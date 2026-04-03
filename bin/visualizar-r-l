@@ -1,0 +1,266 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+APP_NAME="visualizar-r-l"
+URL="https://chatgpt.com/codex/settings/usage"
+SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
+SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
+PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+DEFAULT_STATE_ROOT="${XDG_STATE_HOME:-$HOME/.local/state}/${APP_NAME}"
+STATE_ROOT="${VRL_STATE_ROOT:-$DEFAULT_STATE_ROOT}"
+REFRESH_SECONDS="${VRL_REFRESH_SECONDS:-45}"
+DEBUG_PORT="${VRL_DEBUG_PORT:-9223}"
+
+ensure_state_root() {
+  if mkdir -p "$STATE_ROOT" 2>/dev/null; then
+    return 0
+  fi
+
+  STATE_ROOT="$SCRIPT_DIR/.state"
+  mkdir -p "$STATE_ROOT"
+}
+
+ensure_state_root
+PROFILE_DIR="${VRL_PROFILE_DIR:-$STATE_ROOT/chrome-profile}"
+PID_FILE="$STATE_ROOT/chrome.pid"
+LOG_FILE="$STATE_ROOT/chrome.log"
+mkdir -p "$PROFILE_DIR"
+
+die() {
+  printf 'Error: %s\n' "$*" >&2
+  exit 1
+}
+
+find_browser() {
+  local candidate
+  for candidate in \
+    "${CHROME_BIN:-}" \
+    google-chrome \
+    google-chrome-stable \
+    chromium-browser \
+    chromium
+  do
+    if [[ -n "$candidate" ]] && command -v "$candidate" >/dev/null 2>&1; then
+      command -v "$candidate"
+      return 0
+    fi
+  done
+
+  return 1
+}
+
+usage() {
+  cat <<'EOF'
+Uso:
+  visualizar-r-l               Muestra las dos barras una vez
+  visualizar-r-l watch         Refresca continuamente
+  visualizar-r-l login         Abre Chrome en background con perfil persistente
+  visualizar-r-l status        Muestra si la sesión en background está activa
+  visualizar-r-l stop          Cierra la sesión en background
+  visualizar-r-l doctor        Verifica dependencias y estado local
+  visualizar-r-l raw           Imprime el texto extraído de la página para depuración
+  visualizar-r-l debug         Igual que raw, pero con trazas de ejecución
+  visualizar-r-l help          Muestra esta ayuda
+
+Variables opcionales:
+  CHROME_BIN           Ruta al binario de Chrome/Chromium
+  VRL_PROFILE_DIR      Directorio de perfil persistente
+  VRL_REFRESH_SECONDS  Segundos entre refresh en modo watch
+  VRL_DEBUG_PORT       Puerto de DevTools para la sesión visible
+EOF
+}
+
+print_kv() {
+  printf '%-14s %s\n' "$1" "$2"
+}
+
+is_login_running() {
+  if [[ ! -f "$PID_FILE" ]]; then
+    return 1
+  fi
+
+  local pid
+  pid="$(cat "$PID_FILE" 2>/dev/null || true)"
+  [[ -n "$pid" ]] || return 1
+  kill -0 "$pid" 2>/dev/null
+}
+
+run_helper() {
+  local mode="$1"
+  local debug_flag="${2:-}"
+  local browser
+  browser="$(find_browser)" || die "No encontré Chrome/Chromium. Define CHROME_BIN."
+
+  CHROME_BIN="$browser" \
+  VRL_PROFILE_DIR="$PROFILE_DIR" \
+  VRL_URL="$URL" \
+  VRL_DEBUG_PORT="$DEBUG_PORT" \
+  node "$PROJECT_ROOT/src/fetch-usage.mjs" "$mode" "$debug_flag"
+}
+
+launch_login() {
+  local browser
+  browser="$(find_browser)" || die "No encontré Chrome/Chromium. Define CHROME_BIN."
+
+  if is_login_running; then
+    printf 'La sesión ya está activa en background. PID: %s\n' "$(cat "$PID_FILE")"
+    printf 'DevTools remoto: http://127.0.0.1:%s\n' "$DEBUG_PORT"
+    printf 'Si necesitas reiniciarla, usa `visualizar-r-l stop`.\n'
+    return 0
+  fi
+
+  printf 'Abriendo %s en background con perfil persistente en %s\n' "$browser" "$PROFILE_DIR"
+  printf 'DevTools remoto: http://127.0.0.1:%s\n' "$DEBUG_PORT"
+  printf 'Log: %s\n' "$LOG_FILE"
+
+  : > "$LOG_FILE"
+  setsid "$browser" \
+    --user-data-dir="$PROFILE_DIR" \
+    --remote-debugging-port="$DEBUG_PORT" \
+    --remote-allow-origins='*' \
+    --new-window \
+    "$URL" \
+    >>"$LOG_FILE" 2>&1 < /dev/null &
+
+  local pid=$!
+  echo "$pid" > "$PID_FILE"
+  sleep 1
+
+  if kill -0 "$pid" 2>/dev/null; then
+    printf 'Chrome iniciado en background. PID: %s\n' "$pid"
+    printf 'Ahora puedes ejecutar `visualizar-r-l` o `visualizar-r-l watch`.\n'
+    return 0
+  fi
+
+  rm -f "$PID_FILE"
+  die "No pude iniciar Chrome en background. Revisa $LOG_FILE"
+}
+
+show_status() {
+  if is_login_running; then
+    printf 'Sesión activa. PID: %s\n' "$(cat "$PID_FILE")"
+    printf 'DevTools remoto: http://127.0.0.1:%s\n' "$DEBUG_PORT"
+    printf 'Perfil: %s\n' "$PROFILE_DIR"
+    printf 'Log: %s\n' "$LOG_FILE"
+    return 0
+  fi
+
+  printf 'No hay una sesión activa en background.\n'
+  printf 'Ejecuta `visualizar-r-l login`.\n'
+}
+
+stop_login() {
+  if ! is_login_running; then
+    rm -f "$PID_FILE"
+    printf 'No hay una sesión activa en background.\n'
+    return 0
+  fi
+
+  local pid
+  pid="$(cat "$PID_FILE")"
+
+  if kill "$pid" 2>/dev/null; then
+    rm -f "$PID_FILE"
+    printf 'Sesión detenida. PID anterior: %s\n' "$pid"
+    return 0
+  fi
+
+  die "No pude detener el proceso $pid"
+}
+
+doctor() {
+  local browser node_bin npm_bin
+  browser="$(find_browser || true)"
+  node_bin="$(command -v node || true)"
+  npm_bin="$(command -v npm || true)"
+
+  print_kv "Proyecto" "$PROJECT_ROOT"
+  print_kv "State dir" "$STATE_ROOT"
+  print_kv "Profile dir" "$PROFILE_DIR"
+  print_kv "Browser" "${browser:-missing}"
+  print_kv "Node" "${node_bin:-missing}"
+  print_kv "npm" "${npm_bin:-missing}"
+  print_kv "DevTools" "127.0.0.1:$DEBUG_PORT"
+
+  if [[ -f "$PROJECT_ROOT/package.json" ]]; then
+    print_kv "package.json" "ok"
+  else
+    print_kv "package.json" "missing"
+  fi
+
+  if [[ -d "$PROJECT_ROOT/node_modules/puppeteer-core" ]]; then
+    print_kv "puppeteer" "ok"
+  else
+    print_kv "puppeteer" "missing"
+  fi
+
+  if is_login_running; then
+    print_kv "Session" "active (PID $(cat "$PID_FILE"))"
+  else
+    print_kv "Session" "inactive"
+  fi
+}
+
+dump_dom() {
+  run_helper raw
+}
+
+raw_text() {
+  run_helper raw
+}
+
+run_once() {
+  run_helper render
+}
+
+watch_mode() {
+  while true; do
+    clear
+    if ! run_once; then
+      exit_code=$?
+      printf '\nReintentando en %ss...\n' "$REFRESH_SECONDS" >&2
+      sleep "$REFRESH_SECONDS"
+      continue
+    fi
+    sleep "$REFRESH_SECONDS"
+  done
+}
+
+main() {
+  case "${1:-}" in
+    "" )
+      run_once
+      ;;
+    watch )
+      watch_mode
+      ;;
+    login )
+      launch_login
+      ;;
+    status )
+      show_status
+      ;;
+    stop )
+      stop_login
+      ;;
+    doctor )
+      doctor
+      ;;
+    raw )
+      raw_text
+      ;;
+    debug )
+      run_helper raw --debug
+      ;;
+    help|-h|--help )
+      usage
+      ;;
+    * )
+      usage >&2
+      exit 1
+      ;;
+  esac
+}
+
+main "$@"
