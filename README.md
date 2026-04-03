@@ -1,12 +1,12 @@
 # visualizar-r-l
 
-(banner_visualizar.png)
+![Banner de visualizar-r-l](banner_visualizar.png)
 
 Una CLI liviana para ver los rate limits de Codex sin salir de la terminal. Si eres de los que revisan su uso con `tmux`, `weechat` o cualquier terminal de la vieja escuela, este mini panel te da dos barras limpias y un `watch` para mantener el pulso del consumo.
 
 ## Qué se ve
 
-(example.png)
+![Ejemplo de uso de visualizar-r-l](example.png)
 
 1. **Dos ventanas**: carga de 5h y semanal con porcentajes coloreados (verde/amarillo/rojo según urgencia).
 2. **Reset automático**: el parser extrae etiquetas como `Reset:` y muestra cuándo se renueva cada cuota.
