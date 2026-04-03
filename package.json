@@ -1,6 +1,6 @@
 {
   "name": "visualizar-rate-limit",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "TUI para ver el rate limit de Codex desde chatgpt.com/codex/settings/usage",
   "type": "module",
   "bin": {
@@ -11,7 +11,9 @@
     "src",
     "scripts",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "banner_visualizar.png",
+    "example.png"
   ],
   "scripts": {
     "postinstall": "chmod +x ./bin/visualizar-r-l ./src/fetch-usage.mjs ./scripts/install.sh",
