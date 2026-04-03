@@ -1,31 +1,28 @@
 # visualizar-r-l
 
-TUI minimalista para ver las dos ventanas de rate limit de Codex usando la página oficial:
+![banner visual](banner_visualizar.png)
 
-`https://chatgpt.com/codex/settings/usage`
+Una CLI liviana para ver los rate limits de Codex sin salir de la terminal. Si eres de los que revisan su uso con `tmux`, `weechat` o cualquier terminal de la vieja escuela, este mini panel te da dos barras limpias y un `watch` para mantener el pulso del consumo.
 
-## Qué hace
+## Qué se ve
 
-- Muestra el uso en dos barras dentro de la terminal.
-- Puede refrescar automáticamente en modo `watch`.
-- Reutiliza una sesión real de Chrome para evitar el challenge anti-bot que bloquea el modo headless directo.
+![banner en terminal](example.png)
 
-## Requisitos
+1. **Dos ventanas**: carga de 5h y semanal con porcentajes coloreados (verde/amarillo/rojo según urgencia).
+2. **Reset automático**: el parser extrae etiquetas como `Reset:` y muestra cuándo se renueva cada cuota.
+3. **Modo `watch`**: refresca el panel cada `45s` y usa la sesión de Chrome que ya tienes abierta para evitar bloqueos anti-bot.
 
-- Linux
-- Node.js 20+
-- Google Chrome o Chromium
-- Una cuenta con acceso a la página de usage de Codex
+De momento solo funciona con `chatgpt.com/codex/settings/usage`. Próximamente integraré otras plataformas (Anthropic, Gemini, etc.) manteniendo el mismo enfoque simple y terminal-first.
 
 ## Instalación
 
-### Opción 1: desde npm
+### Desde npm
 
 ```bash
 npm install -g visualizar-rate-limit
 ```
 
-### Opción 2: desde git
+### Desde git
 
 ```bash
 git clone git@github.com:NicBJ/visualizar-rate-limit.git
@@ -33,97 +30,37 @@ cd visualizar-rate-limit
 ./scripts/install.sh
 ```
 
-El instalador hace dos cosas:
+## Flujo básico
 
-- instala dependencias con `npm install`
-- crea un symlink en `~/.local/bin/visualizar-r-l`
+1. `visualizar-r-l login`: abre Chrome en background con DevTools remoto y deja la página de usage cargada.
+2. `visualizar-r-l`: muestra las barras una vez.
+3. `visualizar-r-l watch`: monitorea cada 45 segundos.
 
-## Uso rápido
+Rodea `watch` con `VRL_REFRESH_SECONDS=15` si necesitas un refresco más agresivo.
 
-1. Inicia la sesión de Chrome en background:
+## Comandos útiles
 
-```bash
-visualizar-r-l login
 ```
-
-2. Inicia sesión en ChatGPT si hace falta y deja abierta la ventana de usage que lanzó el comando.
-
-3. Consulta el estado:
-
-```bash
-visualizar-r-l
-```
-
-4. Refresco continuo:
-
-```bash
-visualizar-r-l watch
-```
-
-## Comandos
-
-```bash
-visualizar-r-l
-visualizar-r-l watch
 visualizar-r-l login
 visualizar-r-l status
 visualizar-r-l stop
-visualizar-r-l doctor
+visualizar-r-l watch
 visualizar-r-l raw
 visualizar-r-l debug
-```
-
-## Configuración
-
-Variables soportadas:
-
-```bash
-VRL_REFRESH_SECONDS=15 visualizar-r-l watch
-VRL_DEBUG_PORT=9223 visualizar-r-l login
-VRL_PROFILE_DIR="$HOME/.config/visualizar-r-l-profile" visualizar-r-l login
-VRL_STATE_ROOT="$HOME/.local/state/visualizar-r-l" visualizar-r-l status
-CHROME_BIN=/usr/bin/google-chrome visualizar-r-l login
-```
-
-## Cómo funciona
-
-`visualizar-r-l login` abre Chrome con un perfil persistente y DevTools remoto.
-
-Luego `visualizar-r-l` se conecta a esa sesión visible y lee el contenido de `chatgpt.com/codex/settings/usage`. Esto evita el challenge "Just a moment..." que suele aparecer cuando se intenta automatizar la página con un navegador headless aislado.
-
-## Solución de problemas
-
-### `visualizar-r-l` no muestra nada útil
-
-Ejecuta:
-
-```bash
-visualizar-r-l debug
-```
-
-### La sesión dejó de responder
-
-```bash
-visualizar-r-l stop
-visualizar-r-l login
-```
-
-### Verificación local
-
-```bash
 visualizar-r-l doctor
 ```
 
-## Publicación
+`status` y `stop` controlan la sesión en background; `doctor` verifica dependencias; `debug` imprime trazas en caso de parsing extraño.
 
-Antes de publicar en npm:
+## Personalización
 
-```bash
-npm run pack:dry
-```
+- `CHROME_BIN`: forzar un binario distinto.
+- `VRL_PROFILE_DIR`: guarda sesiones en otra carpeta.
+- `VRL_DEBUG_PORT`: cambia el puerto DevTools si 9223 está en uso.
+- `VRL_REFRESH_SECONDS`: intervalo del modo `watch`.
 
-Luego:
+## Próximos pasos
 
-```bash
-npm publish
-```
+1. Añadir soporte para Anthropic y Gemini (manteniendo extractor basado en sesión real).
+2. Agregar tests que validen el parser con HTML de ejemplo.
+3. Publicar releases en npm y crear un `CHANGELOG.md`.
