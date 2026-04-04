@@ -97,6 +97,20 @@ function fallbackWindows(text) {
   ];
 }
 
+function parseWindows(text) {
+  const windows = [
+    findWindow(text, 'Ventana 5h', [
+      /(?:5\s*h|5-hour|5 hour|five hour)[\s\S]{0,220}/i,
+      /(?:hourly|hours?)[\s\S]{0,220}/i,
+    ]),
+    findWindow(text, 'Ventana semanal', [
+      /(?:weekly|week(?:ly)?|7\s*days?)[\s\S]{0,220}/i,
+    ]),
+  ].filter(Boolean);
+
+  return windows.length >= 2 ? windows : fallbackWindows(text);
+}
+
 function colorize(percent, value) {
   if (!process.stdout.isTTY && !forceColor) return value;
   if (percent < 20) return `\x1b[31m${value}\x1b[0m`;
@@ -120,17 +134,7 @@ function renderBar(percent, width = getBarWidth()) {
 }
 
 function render(text) {
-  const windows = [
-    findWindow(text, 'Ventana 5h', [
-      /(?:5\s*h|5-hour|5 hour|five hour)[\s\S]{0,180}/i,
-      /(?:hourly|hours?)[\s\S]{0,180}/i,
-    ]),
-    findWindow(text, 'Ventana semanal', [
-      /(?:weekly|week(?:ly)?|7\s*days?)[\s\S]{0,180}/i,
-    ]),
-  ].filter(Boolean);
-
-  const finalWindows = windows.length >= 2 ? windows : fallbackWindows(text);
+  const finalWindows = parseWindows(text);
 
   if (finalWindows.length < 2) {
     console.error('No pude detectar las dos ventanas de rate limit en el HTML actual.');
@@ -167,15 +171,40 @@ async function readPagePayload(page) {
     href: location.href,
     title: document.title,
     text: document.body?.innerText || '',
+    textContent: document.body?.textContent || '',
     html: document.documentElement?.outerHTML || '',
   }));
 }
 
 function looksUsablePayload(payload) {
-  const text = stripHtml(payload.text || payload.html);
+  const text = stripHtml(payload.text || payload.textContent || payload.html);
   if (!text) return false;
   if (/just a moment|enable javascript and cookies to continue/i.test(text)) return false;
-  return /codex|usage|limit|rate|chatgpt/i.test(text);
+  if (parseWindows(text).length >= 2) return true;
+  return /codex|usage limit|usage breakdown|weekly usage|personal usage|rate limit/i.test(text);
+}
+
+async function readFreshPayload(page, attempts = 4) {
+  let lastPayload = null;
+
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    if (attempt > 0) {
+      await page.waitForTimeout(600);
+    }
+
+    await page.waitForFunction(() => document.body && document.body.innerText.length > 20, { timeout: 3500 }).catch(() => {});
+    await page.waitForNetworkIdle({ idleTime: 300, timeout: 2000 }).catch(() => {});
+
+    const payload = await readPagePayload(page);
+    lastPayload = payload;
+
+    if (looksUsablePayload(payload)) {
+      logDebug(`Payload usable en intento ${attempt + 1}`);
+      return payload;
+    }
+  }
+
+  return lastPayload;
 }
 
 async function ensureUsagePage(page) {
@@ -184,22 +213,14 @@ async function ensureUsagePage(page) {
   if (currentUrl === url) {
     logDebug('Recargando pestaña de usage para obtener valores frescos');
     await page.reload({ waitUntil: 'domcontentloaded', timeout: 20000 }).catch(() => null);
-    await page.waitForFunction(() => document.body && document.body.innerText.length > 50, { timeout: 5000 }).catch(() => {});
-    await page.waitForNetworkIdle({ idleTime: 350, timeout: 2500 }).catch(() => {});
-
-    const payload = await readPagePayload(page);
+    const payload = await readFreshPayload(page);
     if (looksUsablePayload(payload)) return payload;
   }
 
   logDebug(`Abriendo ${url}`);
   await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 20000 });
   logDebug('DOM content loaded');
-  await page.waitForFunction(() => document.body && document.body.innerText.length > 50, { timeout: 5000 }).catch(() => {});
-  logDebug('Paso waitForFunction');
-  await page.waitForNetworkIdle({ idleTime: 350, timeout: 2500 }).catch(() => {});
-  logDebug('Paso waitForNetworkIdle');
-
-  return readPagePayload(page);
+  return readFreshPayload(page);
 }
 
 let browser;
@@ -219,7 +240,12 @@ try {
   logDebug('Conexión establecida');
 
   const existingPages = await browser.pages();
-  let page = existingPages.find((candidate) => candidate.url().startsWith('https://chatgpt.com/'));
+  let page =
+    existingPages.find((candidate) => candidate.url() === url) ||
+    existingPages.find((candidate) => candidate.url().startsWith(`${url}?`)) ||
+    existingPages.find((candidate) => candidate.url().includes('/codex/settings/usage')) ||
+    existingPages.find((candidate) => candidate.url().startsWith('https://chatgpt.com/'));
+
   if (!page) {
     page = await browser.newPage();
   }
@@ -232,7 +258,7 @@ try {
   });
   const payload = await ensureUsagePage(page);
 
-  const text = stripHtml(payload.text || payload.html);
+  const text = stripHtml(payload.text || payload.textContent || payload.html);
   logDebug(`Título detectado: ${payload.title}`);
   logDebug(`URL detectada: ${payload.href}`);
   logDebug(`Largo texto: ${text.length}`);
