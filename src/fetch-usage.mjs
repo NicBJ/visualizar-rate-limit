@@ -5,6 +5,7 @@ import puppeteer from 'puppeteer-core';
 
 const mode = process.argv[2] || 'render';
 const debug = process.argv.includes('--debug') || process.env.VRL_DEBUG === '1';
+const forceColor = process.env.VRL_FORCE_COLOR === '1';
 const url = process.env.VRL_URL || 'https://chatgpt.com/codex/settings/usage';
 const browserPath = process.env.CHROME_BIN;
 const userDataDir = process.env.VRL_PROFILE_DIR;
@@ -97,13 +98,21 @@ function fallbackWindows(text) {
 }
 
 function colorize(percent, value) {
-  if (!process.stdout.isTTY) return value;
+  if (!process.stdout.isTTY && !forceColor) return value;
   if (percent < 20) return `\x1b[31m${value}\x1b[0m`;
   if (percent <= 50) return `\x1b[33m${value}\x1b[0m`;
   return `\x1b[32m${value}\x1b[0m`;
 }
 
-function renderBar(percent, width = 38) {
+function getBarWidth() {
+  if (!process.stdout.isTTY) return 38;
+
+  const columns = process.stdout.columns || 80;
+  const reservedWidth = 24;
+  return clamp(columns - reservedWidth, 10, 60);
+}
+
+function renderBar(percent, width = getBarWidth()) {
   const filled = Math.round((percent / 100) * width);
   const empty = Math.max(0, width - filled);
   const bar = `${'█'.repeat(filled)}${'░'.repeat(empty)}`;
@@ -173,11 +182,13 @@ async function ensureUsagePage(page) {
   const currentUrl = page.url();
 
   if (currentUrl === url) {
+    logDebug('Recargando pestaña de usage para obtener valores frescos');
+    await page.reload({ waitUntil: 'domcontentloaded', timeout: 20000 }).catch(() => null);
+    await page.waitForFunction(() => document.body && document.body.innerText.length > 50, { timeout: 5000 }).catch(() => {});
+    await page.waitForNetworkIdle({ idleTime: 350, timeout: 2500 }).catch(() => {});
+
     const payload = await readPagePayload(page);
-    if (looksUsablePayload(payload)) {
-      logDebug('Reutilizando pestaña existente ya cargada');
-      return payload;
-    }
+    if (looksUsablePayload(payload)) return payload;
   }
 
   logDebug(`Abriendo ${url}`);

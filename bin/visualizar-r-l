@@ -119,6 +119,9 @@ launch_login() {
     --user-data-dir="$PROFILE_DIR" \
     --remote-debugging-port="$DEBUG_PORT" \
     --remote-allow-origins='*' \
+    --disable-background-timer-throttling \
+    --disable-backgrounding-occluded-windows \
+    --disable-renderer-backgrounding \
     --new-window \
     "$URL" \
     >>"$LOG_FILE" 2>&1 < /dev/null &
@@ -215,11 +218,23 @@ run_once() {
 }
 
 watch_mode() {
+  local first_render=1
+  local frame=""
+  export VRL_FORCE_COLOR=1
+
+  trap 'printf "\033[?25h"' EXIT INT TERM
+
   while true; do
-    clear
-    if ! run_once; then
+    if frame="$(run_once 2>&1)"; then
+      if [[ "$first_render" -eq 1 ]]; then
+        first_render=0
+        printf '\033[?25l\033[2J\033[H%s' "$frame"
+      else
+        printf '\033[H\033[J%s' "$frame"
+      fi
+    else
       exit_code=$?
-      printf '\nReintentando en %ss...\n' "$REFRESH_SECONDS" >&2
+      printf '\033[H\033[J%s\n\nReintentando en %ss...\n' "$frame" "$REFRESH_SECONDS" >&2
       sleep "$REFRESH_SECONDS"
       continue
     fi
