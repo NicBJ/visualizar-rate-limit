@@ -16,7 +16,6 @@
     "example.png"
   ],
   "scripts": {
-    "postinstall": "chmod +x ./bin/visualizar-r-l ./src/fetch-usage.mjs ./scripts/install.sh",
     "doctor": "node ./src/fetch-usage.mjs raw --debug",
     "pack:dry": "npm pack --dry-run"
   },

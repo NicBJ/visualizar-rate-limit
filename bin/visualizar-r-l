@@ -1,58 +1,47 @@
-#!/usr/bin/env bash
+#!/usr/bin/env node
 
-set -euo pipefail
+import { spawnSync, spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import process from 'node:process';
+import { fileURLToPath } from 'node:url';
 
-APP_NAME="visualizar-r-l"
-URL="https://chatgpt.com/codex/settings/usage"
-SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
-SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
-PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-DEFAULT_STATE_ROOT="${XDG_STATE_HOME:-$HOME/.local/state}/${APP_NAME}"
-STATE_ROOT="${VRL_STATE_ROOT:-$DEFAULT_STATE_ROOT}"
-REFRESH_SECONDS="${VRL_REFRESH_SECONDS:-45}"
-DEBUG_PORT="${VRL_DEBUG_PORT:-9223}"
+const APP_NAME = 'visualizar-r-l';
+const URL = 'https://chatgpt.com/codex/settings/usage';
+const __filename = fileURLToPath(import.meta.url);
+const SCRIPT_DIR = path.dirname(__filename);
+const PROJECT_ROOT = path.resolve(SCRIPT_DIR, '..');
+const defaultStateBase = process.env.XDG_STATE_HOME || path.join(os.homedir(), '.local', 'state');
+let stateRoot = process.env.VRL_STATE_ROOT || path.join(defaultStateBase, APP_NAME);
+const REFRESH_SECONDS = Number(process.env.VRL_REFRESH_SECONDS || '45');
+const DEBUG_PORT = process.env.VRL_DEBUG_PORT || '9223';
+const IS_WINDOWS = process.platform === 'win32';
 
-ensure_state_root() {
-  if mkdir -p "$STATE_ROOT" 2>/dev/null; then
-    return 0
-  fi
-
-  STATE_ROOT="$SCRIPT_DIR/.state"
-  mkdir -p "$STATE_ROOT"
+function ensureStateRoot() {
+  try {
+    fs.mkdirSync(stateRoot, { recursive: true });
+  } catch {
+    stateRoot = path.join(PROJECT_ROOT, '.state');
+    fs.mkdirSync(stateRoot, { recursive: true });
+  }
 }
 
-ensure_state_root
-PROFILE_DIR="${VRL_PROFILE_DIR:-$STATE_ROOT/chrome-profile}"
-PID_FILE="$STATE_ROOT/chrome.pid"
-LOG_FILE="$STATE_ROOT/chrome.log"
-mkdir -p "$PROFILE_DIR"
+ensureStateRoot();
 
-die() {
-  printf 'Error: %s\n' "$*" >&2
-  exit 1
+const PROFILE_DIR = process.env.VRL_PROFILE_DIR || path.join(stateRoot, 'chrome-profile');
+const PID_FILE = path.join(stateRoot, 'chrome.pid');
+const LOG_FILE = path.join(stateRoot, 'chrome.log');
+
+fs.mkdirSync(PROFILE_DIR, { recursive: true });
+
+function die(message) {
+  console.error(`Error: ${message}`);
+  process.exit(1);
 }
 
-find_browser() {
-  local candidate
-  for candidate in \
-    "${CHROME_BIN:-}" \
-    google-chrome \
-    google-chrome-stable \
-    chromium-browser \
-    chromium
-  do
-    if [[ -n "$candidate" ]] && command -v "$candidate" >/dev/null 2>&1; then
-      command -v "$candidate"
-      return 0
-    fi
-  done
-
-  return 1
-}
-
-usage() {
-  cat <<'EOF'
-Uso:
+function usage() {
+  console.log(`Uso:
   visualizar-r-l               Muestra las dos barras una vez
   visualizar-r-l watch         Refresca continuamente
   visualizar-r-l login         Abre Chrome en background con perfil persistente
@@ -67,215 +56,298 @@ Variables opcionales:
   CHROME_BIN           Ruta al binario de Chrome/Chromium
   VRL_PROFILE_DIR      Directorio de perfil persistente
   VRL_REFRESH_SECONDS  Segundos entre refresh en modo watch
-  VRL_DEBUG_PORT       Puerto de DevTools para la sesión visible
-EOF
+  VRL_DEBUG_PORT       Puerto de DevTools para la sesión visible`);
 }
 
-print_kv() {
-  printf '%-14s %s\n' "$1" "$2"
+function printKv(key, value) {
+  console.log(`${key.padEnd(14)} ${value}`);
 }
 
-is_login_running() {
-  if [[ ! -f "$PID_FILE" ]]; then
-    return 1
-  fi
-
-  local pid
-  pid="$(cat "$PID_FILE" 2>/dev/null || true)"
-  [[ -n "$pid" ]] || return 1
-  kill -0 "$pid" 2>/dev/null
+function commandExists(cmd, args = ['--version']) {
+  const result = spawnSync(cmd, args, { stdio: 'ignore', shell: false });
+  return !result.error;
 }
 
-run_helper() {
-  local mode="$1"
-  local debug_flag="${2:-}"
-  local browser
-  browser="$(find_browser)" || die "No encontré Chrome/Chromium. Define CHROME_BIN."
+function findBrowser() {
+  const candidates = [];
 
-  CHROME_BIN="$browser" \
-  VRL_PROFILE_DIR="$PROFILE_DIR" \
-  VRL_URL="$URL" \
-  VRL_DEBUG_PORT="$DEBUG_PORT" \
-  node "$PROJECT_ROOT/src/fetch-usage.mjs" "$mode" "$debug_flag"
+  if (process.env.CHROME_BIN) candidates.push(process.env.CHROME_BIN);
+
+  if (IS_WINDOWS) {
+    candidates.push(
+      'chrome',
+      'chrome.exe',
+      'msedge',
+      'msedge.exe',
+      path.join(process.env['ProgramFiles'] || 'C:\\Program Files', 'Google', 'Chrome', 'Application', 'chrome.exe'),
+      path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Google', 'Chrome', 'Application', 'chrome.exe'),
+      path.join(process.env.LOCALAPPDATA || '', 'Google', 'Chrome', 'Application', 'chrome.exe'),
+      path.join(process.env['ProgramFiles'] || 'C:\\Program Files', 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+      path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+    );
+  } else {
+    candidates.push('google-chrome', 'google-chrome-stable', 'chromium-browser', 'chromium');
+  }
+
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    if (path.isAbsolute(candidate) && fs.existsSync(candidate)) return candidate;
+    if (commandExists(candidate)) return candidate;
+  }
+
+  return null;
 }
 
-launch_login() {
-  local browser
-  browser="$(find_browser)" || die "No encontré Chrome/Chromium. Define CHROME_BIN."
-
-  if is_login_running; then
-    printf 'La sesión ya está activa en background. PID: %s\n' "$(cat "$PID_FILE")"
-    printf 'DevTools remoto: http://127.0.0.1:%s\n' "$DEBUG_PORT"
-    printf 'Si necesitas reiniciarla, usa `visualizar-r-l stop`.\n'
-    return 0
-  fi
-
-  printf 'Abriendo %s en background con perfil persistente en %s\n' "$browser" "$PROFILE_DIR"
-  printf 'DevTools remoto: http://127.0.0.1:%s\n' "$DEBUG_PORT"
-  printf 'Log: %s\n' "$LOG_FILE"
-
-  : > "$LOG_FILE"
-  setsid "$browser" \
-    --user-data-dir="$PROFILE_DIR" \
-    --remote-debugging-port="$DEBUG_PORT" \
-    --remote-allow-origins='*' \
-    --disable-background-timer-throttling \
-    --disable-backgrounding-occluded-windows \
-    --disable-renderer-backgrounding \
-    --new-window \
-    "$URL" \
-    >>"$LOG_FILE" 2>&1 < /dev/null &
-
-  local pid=$!
-  echo "$pid" > "$PID_FILE"
-  sleep 1
-
-  if kill -0 "$pid" 2>/dev/null; then
-    printf 'Chrome iniciado en background. PID: %s\n' "$pid"
-    printf 'Ahora puedes ejecutar `visualizar-r-l` o `visualizar-r-l watch`.\n'
-    return 0
-  fi
-
-  rm -f "$PID_FILE"
-  die "No pude iniciar Chrome en background. Revisa $LOG_FILE"
+function readPid() {
+  try {
+    return fs.readFileSync(PID_FILE, 'utf8').trim();
+  } catch {
+    return '';
+  }
 }
 
-show_status() {
-  if is_login_running; then
-    printf 'Sesión activa. PID: %s\n' "$(cat "$PID_FILE")"
-    printf 'DevTools remoto: http://127.0.0.1:%s\n' "$DEBUG_PORT"
-    printf 'Perfil: %s\n' "$PROFILE_DIR"
-    printf 'Log: %s\n' "$LOG_FILE"
-    return 0
-  fi
+function isLoginRunning() {
+  const pid = readPid();
+  if (!pid) return false;
 
-  printf 'No hay una sesión activa en background.\n'
-  printf 'Ejecuta `visualizar-r-l login`.\n'
+  try {
+    process.kill(Number(pid), 0);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
-stop_login() {
-  if ! is_login_running; then
-    rm -f "$PID_FILE"
-    printf 'No hay una sesión activa en background.\n'
-    return 0
-  fi
+function runHelper(mode, extraArgs = []) {
+  const browser = findBrowser();
+  if (!browser) die('No encontré Chrome/Chromium. Define CHROME_BIN.');
 
-  local pid
-  pid="$(cat "$PID_FILE")"
+  const env = {
+    ...process.env,
+    CHROME_BIN: browser,
+    VRL_PROFILE_DIR: PROFILE_DIR,
+    VRL_URL: URL,
+    VRL_DEBUG_PORT: DEBUG_PORT,
+  };
 
-  if kill "$pid" 2>/dev/null; then
-    rm -f "$PID_FILE"
-    printf 'Sesión detenida. PID anterior: %s\n' "$pid"
-    return 0
-  fi
+  const result = spawnSync(process.execPath, [path.join(PROJECT_ROOT, 'src', 'fetch-usage.mjs'), mode, ...extraArgs], {
+    stdio: ['inherit', 'pipe', 'pipe'],
+    env,
+    encoding: 'utf8',
+  });
 
-  die "No pude detener el proceso $pid"
+  if (result.stdout) process.stdout.write(result.stdout);
+  if (result.stderr) process.stderr.write(result.stderr);
+  if (typeof result.status === 'number') process.exitCode = result.status;
+
+  return {
+    ok: result.status === 0,
+    stdout: result.stdout || '',
+    stderr: result.stderr || '',
+    status: result.status ?? 1,
+  };
 }
 
-doctor() {
-  local browser node_bin npm_bin
-  browser="$(find_browser || true)"
-  node_bin="$(command -v node || true)"
-  npm_bin="$(command -v npm || true)"
+function launchLogin() {
+  const browser = findBrowser();
+  if (!browser) die('No encontré Chrome/Chromium. Define CHROME_BIN.');
 
-  print_kv "Proyecto" "$PROJECT_ROOT"
-  print_kv "State dir" "$STATE_ROOT"
-  print_kv "Profile dir" "$PROFILE_DIR"
-  print_kv "Browser" "${browser:-missing}"
-  print_kv "Node" "${node_bin:-missing}"
-  print_kv "npm" "${npm_bin:-missing}"
-  print_kv "DevTools" "127.0.0.1:$DEBUG_PORT"
+  if (isLoginRunning()) {
+    console.log(`La sesión ya está activa en background. PID: ${readPid()}`);
+    console.log(`DevTools remoto: http://127.0.0.1:${DEBUG_PORT}`);
+    console.log('Si necesitas reiniciarla, usa `visualizar-r-l stop`.');
+    return;
+  }
 
-  if [[ -f "$PROJECT_ROOT/package.json" ]]; then
-    print_kv "package.json" "ok"
-  else
-    print_kv "package.json" "missing"
-  fi
+  console.log(`Abriendo ${browser} en background con perfil persistente en ${PROFILE_DIR}`);
+  console.log(`DevTools remoto: http://127.0.0.1:${DEBUG_PORT}`);
+  console.log(`Log: ${LOG_FILE}`);
 
-  if [[ -d "$PROJECT_ROOT/node_modules/puppeteer-core" ]]; then
-    print_kv "puppeteer" "ok"
-  else
-    print_kv "puppeteer" "missing"
-  fi
+  fs.writeFileSync(LOG_FILE, '');
 
-  if is_login_running; then
-    print_kv "Session" "active (PID $(cat "$PID_FILE"))"
-  else
-    print_kv "Session" "inactive"
-  fi
+  const args = [
+    `--user-data-dir=${PROFILE_DIR}`,
+    `--remote-debugging-port=${DEBUG_PORT}`,
+    '--remote-allow-origins=*',
+    '--disable-background-timer-throttling',
+    '--disable-backgrounding-occluded-windows',
+    '--disable-renderer-backgrounding',
+    '--new-window',
+    URL,
+  ];
+
+  const child = spawn(browser, args, {
+    detached: true,
+    stdio: ['ignore', fs.openSync(LOG_FILE, 'a'), fs.openSync(LOG_FILE, 'a')],
+    windowsHide: false,
+    shell: false,
+  });
+
+  child.unref();
+  fs.writeFileSync(PID_FILE, String(child.pid));
+
+  try {
+    process.kill(child.pid, 0);
+    console.log(`Chrome iniciado en background. PID: ${child.pid}`);
+    console.log('Ahora puedes ejecutar `visualizar-r-l` o `visualizar-r-l watch`.');
+  } catch {
+    try {
+      fs.unlinkSync(PID_FILE);
+    } catch {}
+    die(`No pude iniciar Chrome en background. Revisa ${LOG_FILE}`);
+  }
 }
 
-dump_dom() {
-  run_helper raw
+function showStatus() {
+  if (isLoginRunning()) {
+    console.log(`Sesión activa. PID: ${readPid()}`);
+    console.log(`DevTools remoto: http://127.0.0.1:${DEBUG_PORT}`);
+    console.log(`Perfil: ${PROFILE_DIR}`);
+    console.log(`Log: ${LOG_FILE}`);
+    return;
+  }
+
+  console.log('No hay una sesión activa en background.');
+  console.log('Ejecuta `visualizar-r-l login`.');
 }
 
-raw_text() {
-  run_helper raw
+function stopLogin() {
+  if (!isLoginRunning()) {
+    try {
+      fs.unlinkSync(PID_FILE);
+    } catch {}
+    console.log('No hay una sesión activa en background.');
+    return;
+  }
+
+  const pid = Number(readPid());
+
+  try {
+    process.kill(pid);
+    try {
+      fs.unlinkSync(PID_FILE);
+    } catch {}
+    console.log(`Sesión detenida. PID anterior: ${pid}`);
+  } catch {
+    die(`No pude detener el proceso ${pid}`);
+  }
 }
 
-run_once() {
-  run_helper render
+function doctor() {
+  const browser = findBrowser();
+  const nodeBin = process.execPath || 'missing';
+  const npmBin = spawnSync(IS_WINDOWS ? 'where' : 'which', ['npm'], { encoding: 'utf8' });
+
+  printKv('Proyecto', PROJECT_ROOT);
+  printKv('State dir', stateRoot);
+  printKv('Profile dir', PROFILE_DIR);
+  printKv('Browser', browser || 'missing');
+  printKv('Node', nodeBin);
+  printKv('npm', npmBin.status === 0 ? npmBin.stdout.split(/\r?\n/)[0].trim() : 'missing');
+  printKv('Platform', process.platform);
+  printKv('DevTools', `127.0.0.1:${DEBUG_PORT}`);
+  printKv('package.json', fs.existsSync(path.join(PROJECT_ROOT, 'package.json')) ? 'ok' : 'missing');
+  printKv('puppeteer', fs.existsSync(path.join(PROJECT_ROOT, 'node_modules', 'puppeteer-core')) ? 'ok' : 'missing');
+  printKv('Session', isLoginRunning() ? `active (PID ${readPid()})` : 'inactive');
 }
 
-watch_mode() {
-  local first_render=1
-  local frame=""
-  export VRL_FORCE_COLOR=1
-
-  trap 'printf "\033[?25h"' EXIT INT TERM
-
-  while true; do
-    if frame="$(run_once 2>&1)"; then
-      if [[ "$first_render" -eq 1 ]]; then
-        first_render=0
-        printf '\033[?25l\033[2J\033[H%s' "$frame"
-      else
-        printf '\033[H\033[J%s' "$frame"
-      fi
-    else
-      exit_code=$?
-      printf '\033[H\033[J%s\n\nReintentando en %ss...\n' "$frame" "$REFRESH_SECONDS" >&2
-      sleep "$REFRESH_SECONDS"
-      continue
-    fi
-    sleep "$REFRESH_SECONDS"
-  done
+function runOnce() {
+  const result = runHelper('render');
+  if (!result.ok) process.exit(result.status);
 }
 
-main() {
-  case "${1:-}" in
-    "" )
-      run_once
-      ;;
-    watch )
-      watch_mode
-      ;;
-    login )
-      launch_login
-      ;;
-    status )
-      show_status
-      ;;
-    stop )
-      stop_login
-      ;;
-    doctor )
-      doctor
-      ;;
-    raw )
-      raw_text
-      ;;
-    debug )
-      run_helper raw --debug
-      ;;
-    help|-h|--help )
-      usage
-      ;;
-    * )
-      usage >&2
-      exit 1
-      ;;
-  esac
+async function watchMode() {
+  let firstRender = true;
+  process.env.VRL_FORCE_COLOR = '1';
+
+  const restoreCursor = () => {
+    process.stdout.write('\x1b[?25h');
+  };
+
+  process.on('exit', restoreCursor);
+  process.on('SIGINT', () => {
+    restoreCursor();
+    process.exit(130);
+  });
+  process.on('SIGTERM', () => {
+    restoreCursor();
+    process.exit(143);
+  });
+
+  while (true) {
+    const browser = findBrowser();
+    if (!browser) die('No encontré Chrome/Chromium. Define CHROME_BIN.');
+
+    const env = {
+      ...process.env,
+      CHROME_BIN: browser,
+      VRL_PROFILE_DIR: PROFILE_DIR,
+      VRL_URL: URL,
+      VRL_DEBUG_PORT: DEBUG_PORT,
+      VRL_FORCE_COLOR: '1',
+    };
+
+    const result = spawnSync(process.execPath, [path.join(PROJECT_ROOT, 'src', 'fetch-usage.mjs'), 'render'], {
+      stdio: ['inherit', 'pipe', 'pipe'],
+      env,
+      encoding: 'utf8',
+    });
+
+    const frame = `${result.stdout || ''}${result.stderr || ''}`;
+
+    if (result.status === 0) {
+      if (firstRender) {
+        firstRender = false;
+        process.stdout.write(`\x1b[?25l\x1b[2J\x1b[H${frame}`);
+      } else {
+        process.stdout.write(`\x1b[H\x1b[J${frame}`);
+      }
+    } else {
+      process.stderr.write(`\x1b[H\x1b[J${frame}\n\nReintentando en ${REFRESH_SECONDS}s...\n`);
+    }
+
+    await new Promise((resolve) => setTimeout(resolve, REFRESH_SECONDS * 1000));
+  }
 }
 
-main "$@"
+async function main() {
+  switch (process.argv[2] || '') {
+    case '':
+      runOnce();
+      break;
+    case 'watch':
+      await watchMode();
+      break;
+    case 'login':
+      launchLogin();
+      break;
+    case 'status':
+      showStatus();
+      break;
+    case 'stop':
+      stopLogin();
+      break;
+    case 'doctor':
+      doctor();
+      break;
+    case 'raw':
+      process.exit(runHelper('raw').status);
+      break;
+    case 'debug':
+      process.exit(runHelper('raw', ['--debug']).status);
+      break;
+    case 'help':
+    case '-h':
+    case '--help':
+      usage();
+      break;
+    default:
+      usage();
+      process.exit(1);
+  }
+}
+
+main().catch((error) => {
+  console.error(error?.stack || String(error));
+  process.exit(1);
+});

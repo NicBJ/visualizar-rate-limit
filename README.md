@@ -22,6 +22,8 @@ De momento solo funciona con `chatgpt.com/codex/settings/usage`. Próximamente i
 npm install -g visualizar-rate-limit
 ```
 
+Este es el camino recomendado en Linux, macOS, Windows `cmd` y PowerShell. `npm` crea el comando `visualizar-r-l` con el shim correcto para cada sistema.
+
 ### Desde git
 
 ```bash
@@ -29,6 +31,8 @@ git clone git@github.com:NicBJ/visualizar-rate-limit.git
 cd visualizar-rate-limit
 ./scripts/install.sh
 ```
+
+La ruta desde git está pensada para entornos con `bash` disponibles, por ejemplo Linux, macOS o WSL.
 
 ## Flujo básico
 
