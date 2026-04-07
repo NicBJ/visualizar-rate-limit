@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import fs from 'node:fs';
 import process from 'node:process';
 import puppeteer from 'puppeteer-core';
 
@@ -9,10 +10,14 @@ const forceColor = process.env.VRL_FORCE_COLOR === '1';
 const url = process.env.VRL_URL || 'https://chatgpt.com/codex/settings/usage';
 const browserPath = process.env.CHROME_BIN;
 const userDataDir = process.env.VRL_PROFILE_DIR;
+const debugHost = process.env.VRL_DEBUG_HOST || '127.0.0.1';
 const debugPort = process.env.VRL_DEBUG_PORT || '9223';
+const chromeLogFile = process.env.VRL_CHROME_LOG_FILE || '';
+const automationMarker = '_visualizar_rl=1';
+const automationUrl = `https://chatgpt.com/?${automationMarker}`;
 
 if (!browserPath) {
-  console.error('No encontré Chrome/Chromium. Define CHROME_BIN o usa el wrapper bash.');
+  console.error('No encontré Chrome/Chromium. Define CHROME_BIN o usa el wrapper.');
   process.exit(1);
 }
 
@@ -25,90 +30,8 @@ function logDebug(message) {
   if (debug) console.error(`[debug] ${message}`);
 }
 
-function stripHtml(input) {
-  return input
-    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ')
-    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' ')
-    .replace(/<svg\b[^>]*>[\s\S]*?<\/svg>/gi, ' ')
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/&nbsp;/g, ' ')
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&#39;/g, "'")
-    .replace(/&quot;/g, '"')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
 function clamp(value, min, max) {
   return Math.max(min, Math.min(max, value));
-}
-
-function extractPercent(segment) {
-  const percentMatch = segment.match(/(\d{1,3})\s*%/);
-  if (percentMatch) return clamp(Number(percentMatch[1]), 0, 100);
-
-  const ratioMatch = segment.match(/(\d+(?:\.\d+)?)\s*\/\s*(\d+(?:\.\d+)?)/);
-  if (ratioMatch) {
-    const used = Number(ratioMatch[1]);
-    const total = Number(ratioMatch[2]);
-    if (total > 0) return clamp(Math.round((used / total) * 100), 0, 100);
-  }
-
-  return null;
-}
-
-function extractReset(segment) {
-  const resetMatch = segment.match(/(?:reset(?:s|ting)?|renews?|refresh(?:es|ing)?)\s+(?:in|on|at)?\s*([^|]+?)(?=(?:\d{1,3}\s*%|\d+\s*\/\s*\d+|$))/i);
-  return resetMatch ? resetMatch[1].trim() : null;
-}
-
-function findWindow(text, label, patterns) {
-  for (const pattern of patterns) {
-    const match = text.match(pattern);
-    if (!match) continue;
-
-    const segment = match[0];
-    const percent = extractPercent(segment);
-    if (percent === null) continue;
-
-    return {
-      label,
-      percent,
-      reset: extractReset(segment),
-      source: segment.trim(),
-    };
-  }
-
-  return null;
-}
-
-function fallbackWindows(text) {
-  const percents = [...text.matchAll(/(\d{1,3})\s*%/g)]
-    .map((m) => clamp(Number(m[1]), 0, 100))
-    .slice(0, 2);
-
-  if (percents.length < 2) return [];
-
-  return [
-    { label: 'Ventana 1', percent: percents[0], reset: null, source: 'fallback' },
-    { label: 'Ventana 2', percent: percents[1], reset: null, source: 'fallback' },
-  ];
-}
-
-function parseWindows(text) {
-  const windows = [
-    findWindow(text, 'Ventana 5h', [
-      /(?:5\s*h|5-hour|5 hour|five hour)[\s\S]{0,220}/i,
-      /(?:hourly|hours?)[\s\S]{0,220}/i,
-    ]),
-    findWindow(text, 'Ventana semanal', [
-      /(?:weekly|week(?:ly)?|7\s*days?)[\s\S]{0,220}/i,
-    ]),
-  ].filter(Boolean);
-
-  return windows.length >= 2 ? windows : fallbackWindows(text);
 }
 
 function colorize(percent, value) {
@@ -133,16 +56,21 @@ function renderBar(percent, width = getBarWidth()) {
   return colorize(percent, bar);
 }
 
-function render(text) {
-  const finalWindows = parseWindows(text);
+function formatTimestamp(timestampSeconds, locale = 'en-US') {
+  if (!Number.isFinite(timestampSeconds) || timestampSeconds <= 0) return null;
 
-  if (finalWindows.length < 2) {
-    console.error('No pude detectar las dos ventanas de rate limit en el HTML actual.');
-    console.error('Prueba `visualizar-r-l raw` y compárteme el texto para ajustar el parser.');
-    process.exit(3);
-  }
+  return new Date(timestampSeconds * 1000).toLocaleString(locale, {
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+    hour12: true,
+  });
+}
 
-  const now = new Date().toLocaleString('es-CL', {
+function formatUpdatedAt() {
+  return new Date().toLocaleString('es-CL', {
     year: 'numeric',
     month: '2-digit',
     day: '2-digit',
@@ -151,76 +79,426 @@ function render(text) {
     second: '2-digit',
     hour12: false,
   });
+}
+
+function titleCase(value) {
+  return value
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(' ');
+}
+
+function describeWindowSeconds(limitWindowSeconds) {
+  const seconds = Number(limitWindowSeconds);
+
+  if (!Number.isFinite(seconds) || seconds <= 0) {
+    return { label: 'Ventana', detail: 'Usage limit' };
+  }
+
+  const tolerance = 120;
+  const hour = 60 * 60;
+  const day = 24 * hour;
+  const week = 7 * day;
+
+  if (Math.abs(seconds - 5 * hour) <= tolerance) {
+    return { label: 'Ventana 5h', detail: '5-hour usage limit' };
+  }
+
+  if (Math.abs(seconds - week) <= tolerance) {
+    return { label: 'Ventana semanal', detail: 'Weekly usage limit' };
+  }
+
+  if (seconds < day) {
+    const hours = Math.max(1, Math.round(seconds / hour));
+    return { label: `Ventana ${hours}h`, detail: `${hours}-hour usage limit` };
+  }
+
+  const days = Math.max(1, Math.round(seconds / day));
+  return { label: `Ventana ${days}d`, detail: `${days}-day usage limit` };
+}
+
+function summarizeLimitName(limitName, limitWindowSeconds) {
+  const descriptor = describeWindowSeconds(limitWindowSeconds);
+  if (!limitName) return descriptor;
+
+  const normalized = String(limitName)
+    .replace(/_/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!normalized) return descriptor;
+
+  return {
+    label: titleCase(normalized),
+    detail: descriptor.detail,
+  };
+}
+
+function normalizeWindow(rawWindow, options = {}) {
+  if (!rawWindow || typeof rawWindow !== 'object') return null;
+
+  const usedPercent = clamp(Number(rawWindow.used_percent ?? 0), 0, 100);
+  const remainingPercent = clamp(100 - usedPercent, 0, 100);
+  const descriptor = options.descriptor || describeWindowSeconds(rawWindow.limit_window_seconds);
+
+  return {
+    key: options.key || descriptor.label,
+    label: options.label || descriptor.label,
+    detail: options.detail || descriptor.detail,
+    percent: remainingPercent,
+    reset: formatTimestamp(Number(rawWindow.reset_at)),
+    resetAt: Number(rawWindow.reset_at ?? 0) || null,
+    usedPercent,
+    limitWindowSeconds: Number(rawWindow.limit_window_seconds ?? 0) || null,
+    allowed: options.allowed ?? null,
+    limitReached: options.limitReached ?? null,
+  };
+}
+
+function normalizeAdditionalRateLimits(additionalRateLimits) {
+  if (!additionalRateLimits) return [];
+
+  const entries = Array.isArray(additionalRateLimits)
+    ? additionalRateLimits.map((item, index) => [item?.name || `additional-${index}`, item])
+    : Object.entries(additionalRateLimits);
+
+  const windows = [];
+
+  for (const [name, value] of entries) {
+    if (!value || typeof value !== 'object') continue;
+
+    const descriptor = summarizeLimitName(name, value.primary_window?.limit_window_seconds || value.secondary_window?.limit_window_seconds);
+    const common = {
+      allowed: value.allowed ?? null,
+      limitReached: value.limit_reached ?? null,
+    };
+
+    const primary = normalizeWindow(value.primary_window, {
+      ...common,
+      key: `${name}-primary`,
+      label: descriptor.label,
+      detail: descriptor.detail,
+      descriptor,
+    });
+
+    const secondary = normalizeWindow(value.secondary_window, {
+      ...common,
+      key: `${name}-secondary`,
+      label: descriptor.label,
+      detail: descriptor.detail,
+      descriptor,
+    });
+
+    if (primary) windows.push(primary);
+    if (secondary) windows.push(secondary);
+  }
+
+  return windows;
+}
+
+function normalizeUsageWindows(usageJson) {
+  if (!usageJson || typeof usageJson !== 'object') return [];
+
+  const windows = [];
+  const primaryUsage = normalizeWindow(usageJson.rate_limit?.primary_window, {
+    key: 'rate-limit-primary',
+    allowed: usageJson.rate_limit?.allowed ?? null,
+    limitReached: usageJson.rate_limit?.limit_reached ?? null,
+  });
+  const secondaryUsage = normalizeWindow(usageJson.rate_limit?.secondary_window, {
+    key: 'rate-limit-secondary',
+    allowed: usageJson.rate_limit?.allowed ?? null,
+    limitReached: usageJson.rate_limit?.limit_reached ?? null,
+  });
+
+  if (primaryUsage) windows.push(primaryUsage);
+  if (secondaryUsage) windows.push(secondaryUsage);
+
+  if (windows.length < 2) {
+    const codeReviewDescriptor = describeWindowSeconds(
+      usageJson.code_review_rate_limit?.primary_window?.limit_window_seconds ||
+      usageJson.code_review_rate_limit?.secondary_window?.limit_window_seconds,
+    );
+
+    const primaryCodeReview = normalizeWindow(usageJson.code_review_rate_limit?.primary_window, {
+      key: 'code-review-primary',
+      label: 'Code review',
+      detail: codeReviewDescriptor.detail,
+      descriptor: codeReviewDescriptor,
+      allowed: usageJson.code_review_rate_limit?.allowed ?? null,
+      limitReached: usageJson.code_review_rate_limit?.limit_reached ?? null,
+    });
+
+    const secondaryCodeReview = normalizeWindow(usageJson.code_review_rate_limit?.secondary_window, {
+      key: 'code-review-secondary',
+      label: 'Code review',
+      detail: codeReviewDescriptor.detail,
+      descriptor: codeReviewDescriptor,
+      allowed: usageJson.code_review_rate_limit?.allowed ?? null,
+      limitReached: usageJson.code_review_rate_limit?.limit_reached ?? null,
+    });
+
+    if (primaryCodeReview) windows.push(primaryCodeReview);
+    if (secondaryCodeReview) windows.push(secondaryCodeReview);
+  }
+
+  if (windows.length < 2) {
+    windows.push(...normalizeAdditionalRateLimits(usageJson.additional_rate_limits));
+  }
+
+  const deduped = [];
+  const seen = new Set();
+
+  for (const item of windows) {
+    if (!item) continue;
+    const dedupeKey = `${item.key}:${item.label}:${item.limitWindowSeconds}:${item.resetAt}`;
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    deduped.push(item);
+  }
+
+  return deduped.slice(0, 2);
+}
+
+function renderSnapshot(snapshot) {
+  if (!snapshot.windows.length) {
+    console.error('No encontré ventanas de uso válidas en /backend-api/wham/usage.');
+    console.error('Prueba `visualizar-r-l debug` para inspeccionar la respuesta estructurada.');
+    process.exit(3);
+  }
 
   const header = `${'='.repeat(16)} Codex Rate Limit ${'='.repeat(16)}`;
   console.log(header);
-  console.log(`Actualizado: ${now}`);
+  console.log(`Actualizado: ${formatUpdatedAt()}`);
   console.log('');
 
-  for (const item of finalWindows.slice(0, 2)) {
+  for (const item of snapshot.windows) {
     const bar = renderBar(item.percent);
     const pct = colorize(item.percent, `${String(item.percent).padStart(3, ' ')}%`);
     console.log(`${item.label.padEnd(16)} ${pct} ${bar}`);
+    if (item.detail) console.log(`Detalle: ${item.detail}`);
     if (item.reset) console.log(`Reset: ${item.reset}`);
     console.log('');
   }
 }
 
-async function readPagePayload(page) {
-  return page.evaluate(() => ({
-    href: location.href,
-    title: document.title,
-    text: document.body?.innerText || '',
-    textContent: document.body?.textContent || '',
-    html: document.documentElement?.outerHTML || '',
-  }));
+function sanitizeJsonResult(result) {
+  if (!result) return null;
+
+  return {
+    ok: result.ok,
+    status: result.status,
+    json: result.json ?? null,
+    error: result.error || null,
+  };
 }
 
-function looksUsablePayload(payload) {
-  const text = stripHtml(payload.text || payload.textContent || payload.html);
-  if (!text) return false;
-  if (/just a moment|enable javascript and cookies to continue/i.test(text)) return false;
-  if (parseWindows(text).length >= 2) return true;
-  return /codex|usage limit|usage breakdown|weekly usage|personal usage|rate limit/i.test(text);
+function buildRawOutput(snapshot) {
+  return {
+    source: 'backend-api/wham/usage',
+    context: snapshot.context,
+    session: snapshot.session,
+    usage: sanitizeJsonResult(snapshot.usage),
+    breakdown: sanitizeJsonResult(snapshot.breakdown),
+    windows: snapshot.windows,
+  };
 }
 
-async function readFreshPayload(page, attempts = 4) {
-  let lastPayload = null;
+function readWsEndpointFromLog() {
+  if (!chromeLogFile) return null;
 
-  for (let attempt = 0; attempt < attempts; attempt += 1) {
-    if (attempt > 0) {
-      await page.waitForTimeout(600);
-    }
+  try {
+    const content = fs.readFileSync(chromeLogFile, 'utf8');
+    const matches = content.match(/ws:\/\/\S+/g);
+    return matches?.at(-1) || null;
+  } catch {
+    return null;
+  }
+}
 
-    await page.waitForFunction(() => document.body && document.body.innerText.length > 20, { timeout: 3500 }).catch(() => {});
-    await page.waitForNetworkIdle({ idleTime: 300, timeout: 2000 }).catch(() => {});
+async function connectToBrowser() {
+  const wsEndpoint = readWsEndpointFromLog();
+  let lastError = null;
 
-    const payload = await readPagePayload(page);
-    lastPayload = payload;
-
-    if (looksUsablePayload(payload)) {
-      logDebug(`Payload usable en intento ${attempt + 1}`);
-      return payload;
+  if (wsEndpoint) {
+    try {
+      logDebug(`Intentando conectar por WebSocket: ${wsEndpoint}`);
+      return await puppeteer.connect({
+        browserWSEndpoint: wsEndpoint,
+        defaultViewport: null,
+      });
+    } catch (error) {
+      lastError = error;
+      logDebug(`Falló conexión por WebSocket: ${error.message}`);
     }
   }
 
-  return lastPayload;
-}
+  const browserURLs = [
+    `http://${debugHost}:${debugPort}`,
+    `http://127.0.0.1:${debugPort}`,
+    `http://[::1]:${debugPort}`,
+  ];
 
-async function ensureUsagePage(page) {
-  const currentUrl = page.url();
-
-  if (currentUrl === url) {
-    logDebug('Recargando pestaña de usage para obtener valores frescos');
-    await page.reload({ waitUntil: 'domcontentloaded', timeout: 20000 }).catch(() => null);
-    const payload = await readFreshPayload(page);
-    if (looksUsablePayload(payload)) return payload;
+  for (const browserURL of [...new Set(browserURLs)]) {
+    try {
+      logDebug(`Intentando conectar por browserURL: ${browserURL}`);
+      return await puppeteer.connect({
+        browserURL,
+        defaultViewport: null,
+      });
+    } catch (error) {
+      lastError = error;
+    }
   }
 
-  logDebug(`Abriendo ${url}`);
-  await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 20000 });
-  logDebug('DOM content loaded');
-  return readFreshPayload(page);
+  throw lastError || new Error(`No pude conectar al navegador en ${debugHost}:${debugPort}`);
+}
+
+async function ensureAutomationPage(browser) {
+  const pages = await browser.pages();
+
+  for (const candidate of pages) {
+    if (candidate.url().includes(automationMarker)) {
+      logDebug(`Usando página de automatización existente: ${candidate.url()}`);
+      return candidate;
+    }
+  }
+
+  for (const candidate of pages) {
+    if (candidate.url().startsWith('https://chatgpt.com/')) {
+      logDebug(`Usando página existente de chatgpt.com: ${candidate.url()}`);
+      return candidate;
+    }
+  }
+
+  const page = await browser.newPage();
+  await page.setViewport({ width: 1280, height: 900 }).catch(() => {});
+  logDebug('Creando nueva página de automatización');
+  await page.goto(automationUrl, { waitUntil: 'domcontentloaded', timeout: 20000 }).catch(() => null);
+  return page;
+}
+
+async function ensureSameOriginPage(page) {
+  if (page.url().startsWith('https://chatgpt.com/')) return;
+
+  logDebug(`La página actual no está en chatgpt.com (${page.url() || 'about:blank'}); navegando a ${automationUrl}`);
+  await page.goto(automationUrl, { waitUntil: 'domcontentloaded', timeout: 20000 }).catch(() => null);
+}
+
+async function fetchStructuredSnapshot(page, { includeBreakdown = false } = {}) {
+  const payload = await page.evaluate(async ({ includeBreakdown }) => {
+    const parseResponse = async (response) => {
+      const text = await response.text();
+      let json = null;
+
+      try {
+        json = JSON.parse(text);
+      } catch {}
+
+      return {
+        ok: response.ok,
+        status: response.status,
+        json,
+        error: response.ok ? null : text.slice(0, 1000),
+      };
+    };
+
+    const parseLocalStorageValue = (key) => {
+      if (!key) return null;
+
+      try {
+        return JSON.parse(localStorage.getItem(key) || 'null');
+      } catch {
+        return null;
+      }
+    };
+
+    const context = {
+      href: location.href,
+      title: document.title,
+      build: document.documentElement?.dataset?.build || null,
+      buildNumber: document.documentElement?.dataset?.seq || null,
+      language: document.documentElement?.lang || navigator.language || 'en-US',
+    };
+
+    const sessionResponse = await fetch('/api/auth/session', { credentials: 'include' });
+    const session = await parseResponse(sessionResponse);
+
+    const sessionSummary = session.json ? {
+      user: session.json.user ? {
+        id: session.json.user.id,
+        name: session.json.user.name,
+        email: session.json.user.email,
+      } : null,
+      account: session.json.account || null,
+      expires: session.json.expires || null,
+      authProvider: session.json.authProvider || null,
+    } : null;
+
+    if (!session.ok || !session.json?.accessToken) {
+      return {
+        context,
+        session: {
+          ok: session.ok,
+          status: session.status,
+          json: sessionSummary,
+          error: session.error || 'No access token available from /api/auth/session',
+        },
+        usage: null,
+        breakdown: null,
+      };
+    }
+
+    const deviceId = parseLocalStorageValue('oai-did');
+    const statsigKey = Object.keys(localStorage).find((key) => key.startsWith('statsig.session_id.'));
+    const statsigSession = parseLocalStorageValue(statsigKey);
+
+    const commonHeaders = {
+      accept: '*/*',
+      authorization: `Bearer ${session.json.accessToken}`,
+      'oai-language': context.language,
+      ...(context.build ? { 'oai-client-version': context.build } : {}),
+      ...(context.buildNumber ? { 'oai-client-build-number': context.buildNumber } : {}),
+      ...(deviceId ? { 'oai-device-id': String(deviceId) } : {}),
+      ...(statsigSession?.sessionID ? { 'oai-session-id': statsigSession.sessionID } : {}),
+    };
+
+    const fetchBackendJson = async (path) => {
+      const response = await fetch(path, {
+        credentials: 'include',
+        headers: {
+          ...commonHeaders,
+          'x-openai-target-path': path,
+          'x-openai-target-route': path,
+        },
+      });
+
+      return parseResponse(response);
+    };
+
+    const usage = await fetchBackendJson('/backend-api/wham/usage');
+    const breakdown = includeBreakdown
+      ? await fetchBackendJson('/backend-api/wham/usage/daily-token-usage-breakdown')
+      : null;
+
+    return {
+      context,
+      session: {
+        ok: session.ok,
+        status: session.status,
+        json: sessionSummary,
+        error: session.error,
+      },
+      usage,
+      breakdown,
+    };
+  }, { includeBreakdown });
+
+  return {
+    ...payload,
+    windows: normalizeUsageWindows(payload.usage?.json),
+  };
 }
 
 let browser;
@@ -228,52 +506,44 @@ let hardTimeout;
 
 try {
   hardTimeout = setTimeout(() => {
-    console.error('Timeout duro alcanzado mientras intentaba extraer la página.');
+    console.error('Timeout duro alcanzado mientras intentaba consultar la API de usage.');
     process.exit(124);
-  }, 15000);
+  }, 20000);
 
-  logDebug(`Conectando a Chrome visible en 127.0.0.1:${debugPort}`);
-  browser = await puppeteer.connect({
-    browserURL: `http://127.0.0.1:${debugPort}`,
-    defaultViewport: null,
-  });
+  logDebug(`Conectando a Chrome en ${debugHost}:${debugPort}`);
+  browser = await connectToBrowser();
   logDebug('Conexión establecida');
 
-  const existingPages = await browser.pages();
-  let page =
-    existingPages.find((candidate) => candidate.url() === url) ||
-    existingPages.find((candidate) => candidate.url().startsWith(`${url}?`)) ||
-    existingPages.find((candidate) => candidate.url().includes('/codex/settings/usage')) ||
-    existingPages.find((candidate) => candidate.url().startsWith('https://chatgpt.com/'));
+  const page = await ensureAutomationPage(browser);
+  await ensureSameOriginPage(page);
 
-  if (!page) {
-    page = await browser.newPage();
+  const snapshot = await fetchStructuredSnapshot(page, { includeBreakdown: mode === 'raw' });
+
+  logDebug(`Contexto: ${snapshot.context?.href || 'sin-url'} :: ${snapshot.context?.title || 'sin-titulo'}`);
+  logDebug(`Session status: ${snapshot.session?.status ?? 'unknown'}`);
+  logDebug(`Usage status: ${snapshot.usage?.status ?? 'unknown'}`);
+  logDebug(`Ventanas detectadas: ${snapshot.windows.length}`);
+
+  if (!snapshot.session?.ok || !snapshot.session?.json) {
+    console.error('No pude obtener una sesión autenticada desde chatgpt.com.');
+    console.error('Ejecuta `visualizar-r-l login`, inicia sesión y vuelve a intentarlo.');
+    if (snapshot.context?.href) console.error(`URL actual: ${snapshot.context.href}`);
+    if (snapshot.context?.title) console.error(`Título: ${snapshot.context.title}`);
+    process.exit(2);
   }
 
-  page.on('console', (msg) => logDebug(`console:${msg.type()}: ${msg.text()}`));
-  page.on('pageerror', (err) => logDebug(`pageerror: ${err.message}`));
-  page.on('requestfailed', (req) => logDebug(`requestfailed: ${req.url()} :: ${req.failure()?.errorText || 'unknown'}`));
-  page.on('framenavigated', (frame) => {
-    if (frame === page.mainFrame()) logDebug(`navegacion: ${frame.url()}`);
-  });
-  const payload = await ensureUsagePage(page);
-
-  const text = stripHtml(payload.text || payload.textContent || payload.html);
-  logDebug(`Título detectado: ${payload.title}`);
-  logDebug(`URL detectada: ${payload.href}`);
-  logDebug(`Largo texto: ${text.length}`);
-
-  if (!text || !/codex|usage|limit|rate|chatgpt/i.test(text)) {
-    console.error('No pude extraer contenido útil desde la página. Ejecuta `visualizar-r-l login` primero.');
-    console.error(`URL actual: ${payload.href}`);
-    console.error(`Título: ${payload.title}`);
+  if (!snapshot.usage?.ok || !snapshot.usage?.json) {
+    console.error('No pude consultar /backend-api/wham/usage con la sesión actual.');
+    console.error(`HTTP status: ${snapshot.usage?.status ?? 'unknown'}`);
+    if (snapshot.context?.href) console.error(`URL actual: ${snapshot.context.href}`);
+    if (snapshot.context?.title) console.error(`Título: ${snapshot.context.title}`);
     process.exit(2);
   }
 
   if (mode === 'raw') {
-    console.log(text);
+    console.log(JSON.stringify(buildRawOutput(snapshot), null, 2));
   } else {
-    render(text);
+    renderSnapshot(snapshot);
   }
 } catch (error) {
   console.error(error?.stack || String(error));
