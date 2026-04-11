@@ -29,63 +29,58 @@ cd visualizar-rate-limit
 npm install -g .
 ```
 
-## Flujo básico
-
-### Codex (ChatGPT/OpenAI)
+## Flujo rápido
 
 ```bash
-visualizar-r-l auth set           # Guarda OAuth token + session ID
-visualizar-r-l                    # Muestra las barras una vez
-visualizar-r-l watch              # Monitorea cada 45 segundos
+# 1. Setup (una sola vez, abre Chrome temporal)
+visualizar-r-l login
+visualizar-r-l auth grab          # Extrae credenciales de Codex y Claude a la vez
+visualizar-r-l stop               # Cierra Chrome, ya no lo necesitas
+
+# 2. Uso diario (sin Chrome)
+visualizar-r-l                    # Codex + Claude juntos
+visualizar-r-l watch              # Refresh continuo cada 45s
 ```
 
-Alternativa legacy con Chrome:
+## Configuración manual (alternativa)
+
+Si prefieres no usar `auth grab`, puedes configurar cada servicio por separado:
 
 ```bash
-visualizar-r-l login              # Abre Chrome en background
-visualizar-r-l                    # Usa la sesión del navegador
+# Codex - pegar OAuth token + session ID manualmente
+visualizar-r-l auth set
+
+# Claude - pegar sessionKey manualmente
+visualizar-r-l claude auth set
+
+# Claude - extraer solo Claude desde Chrome
+visualizar-r-l claude auth grab
 ```
-
-### Claude (Anthropic)
-
-```bash
-visualizar-r-l login              # Abre Chrome en background (si no está corriendo)
-visualizar-r-l claude auth grab   # Extrae sessionKey automáticamente desde Chrome
-visualizar-r-l claude             # Muestra rate limits de Claude
-visualizar-r-l claude watch       # Monitorea Claude cada 45 segundos
-```
-
-Alternativa manual:
-
-```bash
-visualizar-r-l claude auth set    # Pega la sessionKey manualmente
-```
-
-### Vista combinada
-
-Si tienes ambos configurados, `visualizar-r-l` y `visualizar-r-l watch` muestran Codex + Claude juntos.
 
 ## Todos los comandos
 
 ```
 visualizar-r-l                     Codex (+ Claude si está configurado)
-visualizar-r-l watch               Refresh continuo
-visualizar-r-l auth set            Credenciales Codex
+visualizar-r-l watch               Refresh continuo (Ctrl+C para salir)
+
+visualizar-r-l auth grab           Extrae credenciales de Codex y Claude desde Chrome
+visualizar-r-l auth set            Credenciales Codex (manual)
 visualizar-r-l auth status         Estado auth Codex
 visualizar-r-l auth clear          Borrar auth Codex
 
 visualizar-r-l claude              Solo Claude
 visualizar-r-l claude watch        Refresh continuo Claude
-visualizar-r-l claude auth grab    Extrae sessionKey desde Chrome
-visualizar-r-l claude auth set     Credenciales Claude manual
+visualizar-r-l claude auth grab    Extrae solo credenciales de Claude desde Chrome
+visualizar-r-l claude auth set     Credenciales Claude (manual)
 visualizar-r-l claude auth status  Estado auth Claude
 visualizar-r-l claude auth clear   Borrar auth Claude
+visualizar-r-l claude raw / debug  JSON crudo / con trazas
 
 visualizar-r-l login               Chrome en background
 visualizar-r-l status              Estado de la sesión Chrome
 visualizar-r-l stop                Cierra Chrome background
 visualizar-r-l doctor              Verifica dependencias
-visualizar-r-l raw / debug         JSON crudo / con trazas
+visualizar-r-l raw / debug         JSON crudo Codex / con trazas
 visualizar-r-l help                Ayuda
 ```
 
