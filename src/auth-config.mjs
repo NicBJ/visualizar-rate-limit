@@ -131,6 +131,10 @@ function normalizeClaudeAuth(raw, source) {
     source,
     sessionKey,
     orgId: trimString(raw.orgId) || '',
+    cfClearance: trimString(raw.cfClearance) || '',
+    cfBm: trimString(raw.cfBm) || '',
+    cfUvid: trimString(raw.cfUvid) || '',
+    userAgent: trimString(raw.userAgent) || '',
   };
 }
 
@@ -162,6 +166,10 @@ export function writeStoredClaudeAuth(stateRoot, auth) {
   const payload = {
     sessionKey: auth.sessionKey,
     orgId: auth.orgId || '',
+    cfClearance: auth.cfClearance || '',
+    cfBm: auth.cfBm || '',
+    cfUvid: auth.cfUvid || '',
+    userAgent: auth.userAgent || '',
   };
 
   fs.writeFileSync(filePath, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 });
@@ -191,5 +199,7 @@ export function summarizeClaudeAuth(auth) {
     source: auth.source,
     sessionKeySuffix: auth.sessionKey.slice(-8),
     hasOrgId: Boolean(auth.orgId),
+    hasCfClearance: Boolean(auth.cfClearance),
+    mode: auth.cfClearance ? 'direct-api' : 'browser',
   };
 }

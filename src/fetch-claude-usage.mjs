@@ -311,6 +311,53 @@ function buildRawOutput(snapshot) {
   };
 }
 
+/* ── Direct API fetch (no browser needed) ── */
+
+async function parseJsonResponse(resp) {
+  const text = await resp.text();
+  let json = null;
+  try { json = JSON.parse(text); } catch {}
+  return { ok: resp.ok, status: resp.status, json, error: resp.ok ? null : text.slice(0, 1000) };
+}
+
+function buildCookieString(auth) {
+  const parts = [`sessionKey=${auth.sessionKey}`];
+  if (auth.cfClearance) parts.push(`cf_clearance=${auth.cfClearance}`);
+  if (auth.cfBm) parts.push(`__cf_bm=${auth.cfBm}`);
+  if (auth.cfUvid) parts.push(`_cfuvid=${auth.cfUvid}`);
+  return parts.join('; ');
+}
+
+async function fetchDirectSnapshot(auth) {
+  const ua = auth.userAgent || 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36';
+  const cookieStr = buildCookieString(auth);
+  const headers = { accept: 'application/json', cookie: cookieStr, 'user-agent': ua };
+
+  // Resolve orgId
+  let orgId = auth.orgId || null;
+  let orgName = null;
+
+  if (!orgId) {
+    logDebug('Consultando /api/organizations (directo)');
+    const orgsResult = await parseJsonResponse(await fetch('https://claude.ai/api/organizations', { headers }));
+    if (orgsResult.ok && Array.isArray(orgsResult.json) && orgsResult.json.length > 0) {
+      orgId = orgsResult.json[0].uuid || orgsResult.json[0].id;
+      orgName = orgsResult.json[0].name || null;
+    }
+  }
+
+  if (!orgId) {
+    return { source: 'direct-api', orgId: null, orgName: null, usage: { ok: false, status: 0, json: null, error: 'No se pudo obtener orgId' }, windows: [] };
+  }
+
+  logDebug(`Usando orgId: ${orgId} (directo)`);
+  const usage = await parseJsonResponse(
+    await fetch(`https://claude.ai/api/organizations/${orgId}/usage`, { headers }),
+  );
+
+  return { source: 'direct-api', orgId, orgName, usage, windows: normalizeClaudeWindows(usage?.json) };
+}
+
 /* ── Main ── */
 
 let browser;
@@ -322,21 +369,50 @@ try {
     process.exit(124);
   }, 20000);
 
-  logDebug(`Conectando a Chrome en ${debugHost}:${debugPort}`);
-  browser = await connectToBrowser();
-  logDebug('Conexión establecida');
+  const auth = loadClaudeAuth(stateRoot, process.env);
 
-  const page = await ensureClaudePage(browser);
-
-  // Ensure we're on claude.ai
-  if (!page.url().startsWith('https://claude.ai')) {
-    logDebug(`Navegando a claude.ai desde ${page.url()}`);
-    await page.goto('https://claude.ai/settings/usage', { waitUntil: 'domcontentloaded', timeout: 20000 }).catch(() => null);
+  if (!auth) {
+    console.error('No hay credenciales de Claude configuradas.');
+    console.error('Ejecuta `visualizar-r-l claude auth grab` o `visualizar-r-l claude auth set`.');
+    process.exit(2);
   }
 
-  const auth = loadClaudeAuth(stateRoot, process.env);
-  const snapshot = await fetchClaudeSnapshot(page, auth);
+  let snapshot;
 
+  // Try direct API first if we have Cloudflare cookies
+  if (auth.cfClearance) {
+    logDebug('Intentando modo directo (sin Chrome)');
+    try {
+      snapshot = await fetchDirectSnapshot(auth);
+      if (snapshot.usage?.ok) {
+        logDebug('Modo directo exitoso');
+      } else {
+        logDebug(`Modo directo falló (status: ${snapshot.usage?.status}), intentando browser`);
+        snapshot = null;
+      }
+    } catch (error) {
+      logDebug(`Modo directo error: ${error.message}, intentando browser`);
+      snapshot = null;
+    }
+  }
+
+  // Fallback to browser mode
+  if (!snapshot) {
+    logDebug(`Conectando a Chrome en ${debugHost}:${debugPort}`);
+    browser = await connectToBrowser();
+    logDebug('Conexión establecida');
+
+    const page = await ensureClaudePage(browser);
+
+    if (!page.url().startsWith('https://claude.ai')) {
+      logDebug(`Navegando a claude.ai desde ${page.url()}`);
+      await page.goto('https://claude.ai/settings/usage', { waitUntil: 'domcontentloaded', timeout: 20000 }).catch(() => null);
+    }
+
+    snapshot = await fetchClaudeSnapshot(page, auth);
+  }
+
+  logDebug(`Source: ${snapshot.source}`);
   logDebug(`Org: ${snapshot.orgName || snapshot.orgId || 'unknown'}`);
   logDebug(`Usage status: ${snapshot.usage?.status ?? 'unknown'}`);
   logDebug(`Ventanas detectadas: ${snapshot.windows.length}`);
@@ -345,11 +421,9 @@ try {
     console.error('No pude consultar la API de uso de Claude.');
     console.error(`HTTP status: ${snapshot.usage?.status ?? 'unknown'}`);
     if (snapshot.usage?.error) {
-      const errorPreview = snapshot.usage.error.slice(0, 200);
-      console.error(`Error: ${errorPreview}`);
+      console.error(`Error: ${snapshot.usage.error.slice(0, 200)}`);
     }
-    console.error('Asegúrate de estar logueado en claude.ai en la sesión de Chrome.');
-    console.error('Ejecuta `visualizar-r-l login` y luego inicia sesión en claude.ai.');
+    console.error('Ejecuta `visualizar-r-l claude auth grab` para renovar credenciales.');
     process.exit(2);
   }
 

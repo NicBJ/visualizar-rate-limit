@@ -56,13 +56,15 @@ function usage() {
   console.log(`Uso:
   visualizar-r-l               Muestra rate limits de Codex (+ Claude si está configurado)
   visualizar-r-l watch         Refresca continuamente
-  visualizar-r-l auth set      Guarda OAuth token + session ID para Codex
+
+  visualizar-r-l auth grab     Extrae credenciales de Codex y Claude desde Chrome
+  visualizar-r-l auth set      Guarda OAuth token + session ID para Codex (manual)
   visualizar-r-l auth status   Muestra si hay credenciales Codex configuradas
   visualizar-r-l auth clear    Elimina las credenciales Codex guardadas
 
   visualizar-r-l claude             Muestra solo rate limits de Claude
   visualizar-r-l claude watch       Refresca Claude continuamente
-  visualizar-r-l claude auth grab   Extrae sessionKey automáticamente desde Chrome
+  visualizar-r-l claude auth grab   Extrae solo credenciales de Claude desde Chrome
   visualizar-r-l claude auth set    Guarda sessionKey manualmente
   visualizar-r-l claude auth status Muestra si hay credenciales Claude configuradas
   visualizar-r-l claude auth clear  Elimina las credenciales Claude guardadas
@@ -302,6 +304,7 @@ function claudeAuthStatus() {
   printKv('Auth', `ok (${summary.source})`);
   printKv('Session key', `***${summary.sessionKeySuffix}`);
   printKv('Org ID', summary.hasOrgId ? 'set' : 'auto-detect');
+  printKv('Modo', summary.mode === 'direct-api' ? 'directo (sin Chrome)' : 'browser (requiere Chrome)');
 }
 
 function claudeAuthClear() {
@@ -374,10 +377,17 @@ async function claudeAuthGrab() {
     }
   }
 
-  // Extract cookies using CDP
+  // Extract cookies and user-agent using CDP
   const client = await targetPage.createCDPSession();
   const { cookies } = await client.send('Network.getAllCookies');
-  const sessionKeyCookie = cookies.find((c) => c.name === 'sessionKey' && c.domain.includes('claude.ai'));
+  const claudeCookies = cookies.filter((c) => c.domain.includes('claude.ai'));
+  const sessionKeyCookie = claudeCookies.find((c) => c.name === 'sessionKey');
+  const cfClearanceCookie = claudeCookies.find((c) => c.name === 'cf_clearance');
+  const cfBmCookie = claudeCookies.find((c) => c.name === '__cf_bm');
+  const cfUvidCookie = claudeCookies.find((c) => c.name === '_cfuvid');
+
+  // Extract browser user-agent
+  const userAgent = await targetPage.evaluate(() => navigator.userAgent);
 
   await browserInstance.disconnect();
 
@@ -390,17 +400,28 @@ async function claudeAuthGrab() {
   }
 
   const sessionKey = sessionKeyCookie.value;
-  console.log(`sessionKey encontrada (***${sessionKey.slice(-8)})`);
+  const cfClearance = cfClearanceCookie?.value || '';
+  const cfBm = cfBmCookie?.value || '';
+  const cfUvid = cfUvidCookie?.value || '';
 
-  // Try to auto-detect orgId
+  console.log(`sessionKey encontrada (***${sessionKey.slice(-8)})`);
+  if (cfClearance) console.log(`cf_clearance encontrada (modo directo habilitado)`);
+
+  // Build cookie string for direct API calls
+  const cookieParts = [`sessionKey=${sessionKey}`];
+  if (cfClearance) cookieParts.push(`cf_clearance=${cfClearance}`);
+  if (cfBm) cookieParts.push(`__cf_bm=${cfBm}`);
+  if (cfUvid) cookieParts.push(`_cfuvid=${cfUvid}`);
+  const cookieStr = cookieParts.join('; ');
+
+  // Try to auto-detect orgId using direct API (with Cloudflare cookies)
   let orgId = '';
   try {
     const orgResponse = await fetch('https://claude.ai/api/organizations', {
       headers: {
         accept: 'application/json',
-        'content-type': 'application/json',
-        cookie: `sessionKey=${sessionKey}`,
-        'user-agent': 'visualizar-rate-limit/0.2.0',
+        cookie: cookieStr,
+        'user-agent': userAgent,
       },
     });
 
@@ -415,7 +436,7 @@ async function claudeAuthGrab() {
     // orgId auto-detect failed, will try later at fetch time
   }
 
-  writeStoredClaudeAuth(stateRoot, { sessionKey, orgId });
+  writeStoredClaudeAuth(stateRoot, { sessionKey, orgId, cfClearance, cfBm, cfUvid, userAgent });
 
   console.log('');
   console.log(`Credenciales de Claude guardadas en ${CLAUDE_AUTH_FILE}`);
@@ -450,6 +471,139 @@ async function connectPuppeteer() {
 
 function hasClaudeAuth() {
   return Boolean(loadClaudeAuth(stateRoot, process.env));
+}
+
+async function authGrabAll() {
+  console.log('Extrayendo credenciales de Codex y Claude desde Chrome...');
+  console.log('');
+
+  if (!isLoginRunning()) {
+    const browser = findBrowser();
+    if (!browser) die('No encontré Chrome/Chromium. Define CHROME_BIN o ejecuta `visualizar-r-l login` primero.');
+
+    console.log('No hay sesión de Chrome activa. Iniciando una nueva...');
+    await launchLogin({ quiet: true });
+    await waitForChromeReady();
+    console.log('Chrome iniciado. Asegúrate de estar logueado en chatgpt.com y claude.ai.');
+    console.log('Luego vuelve a ejecutar: visualizar-r-l auth grab');
+    return;
+  }
+
+  const browserInstance = await connectPuppeteer();
+  let codexOk = false;
+  let claudeOk = false;
+
+  // ── Codex ──
+  try {
+    const pages = await browserInstance.pages();
+    let codexPage = pages.find((p) => p.url().startsWith('https://chatgpt.com/'));
+
+    if (!codexPage) {
+      codexPage = await browserInstance.newPage();
+      await codexPage.goto('https://chatgpt.com/?_visualizar_rl=1', { waitUntil: 'domcontentloaded', timeout: 20000 }).catch(() => null);
+    }
+
+    if (codexPage.url().startsWith('https://chatgpt.com/')) {
+      const codexAuth = await codexPage.evaluate(() => {
+        const parseLocalStorageValue = (key) => {
+          try { return JSON.parse(localStorage.getItem(key) || 'null'); } catch { return null; }
+        };
+
+        return (async () => {
+          const resp = await fetch('/api/auth/session', { credentials: 'include' });
+          if (!resp.ok) return null;
+          const session = await resp.json();
+          if (!session?.accessToken) return null;
+
+          const deviceId = parseLocalStorageValue('oai-did');
+          const statsigKey = Object.keys(localStorage).find((k) => k.startsWith('statsig.session_id.'));
+          const statsigSession = parseLocalStorageValue(statsigKey);
+
+          return {
+            accessToken: session.accessToken,
+            sessionId: statsigSession?.sessionID || '',
+            language: document.documentElement?.lang || navigator.language || 'en-US',
+            clientVersion: document.documentElement?.dataset?.build || '',
+            clientBuildNumber: document.documentElement?.dataset?.seq || '',
+            deviceId: deviceId ? String(deviceId) : '',
+          };
+        })();
+      });
+
+      if (codexAuth?.accessToken && codexAuth?.sessionId) {
+        writeStoredAuth(stateRoot, codexAuth);
+        console.log(`Codex     sessionId ***${codexAuth.sessionId.slice(-8)}`);
+        codexOk = true;
+      } else {
+        console.log('Codex     no se pudo extraer (inicia sesión en chatgpt.com)');
+      }
+    } else {
+      console.log('Codex     no se pudo navegar a chatgpt.com');
+    }
+  } catch (error) {
+    console.log(`Codex     error: ${error.message}`);
+  }
+
+  // ── Claude ──
+  try {
+    const pages = await browserInstance.pages();
+    let claudePage = pages.find((p) => p.url().startsWith('https://claude.ai'));
+
+    if (!claudePage) {
+      claudePage = await browserInstance.newPage();
+      await claudePage.goto('https://claude.ai/settings/usage', { waitUntil: 'domcontentloaded', timeout: 20000 }).catch(() => null);
+      await wait(2000);
+    }
+
+    if (claudePage.url().startsWith('https://claude.ai')) {
+      const client = await claudePage.createCDPSession();
+      const { cookies } = await client.send('Network.getAllCookies');
+      const claudeCookies = cookies.filter((c) => c.domain.includes('claude.ai'));
+
+      const sessionKey = claudeCookies.find((c) => c.name === 'sessionKey')?.value || '';
+      const cfClearance = claudeCookies.find((c) => c.name === 'cf_clearance')?.value || '';
+      const cfBm = claudeCookies.find((c) => c.name === '__cf_bm')?.value || '';
+      const cfUvid = claudeCookies.find((c) => c.name === '_cfuvid')?.value || '';
+      const userAgent = await claudePage.evaluate(() => navigator.userAgent);
+
+      if (sessionKey) {
+        // Auto-detect orgId
+        let orgId = '';
+        const cookieStr = [`sessionKey=${sessionKey}`, cfClearance ? `cf_clearance=${cfClearance}` : ''].filter(Boolean).join('; ');
+
+        try {
+          const orgResp = await fetch('https://claude.ai/api/organizations', {
+            headers: { accept: 'application/json', cookie: cookieStr, 'user-agent': userAgent },
+          });
+          if (orgResp.ok) {
+            const orgs = await orgResp.json();
+            if (Array.isArray(orgs) && orgs.length > 0) orgId = orgs[0].uuid || orgs[0].id || '';
+          }
+        } catch {}
+
+        writeStoredClaudeAuth(stateRoot, { sessionKey, orgId, cfClearance, cfBm, cfUvid, userAgent });
+        console.log(`Claude    sessionKey ***${sessionKey.slice(-8)}${cfClearance ? '  (modo directo)' : ''}`);
+        claudeOk = true;
+      } else {
+        console.log('Claude    no se pudo extraer (inicia sesión en claude.ai)');
+      }
+    } else {
+      console.log('Claude    no se pudo navegar a claude.ai');
+    }
+  } catch (error) {
+    console.log(`Claude    error: ${error.message}`);
+  }
+
+  await browserInstance.disconnect();
+
+  console.log('');
+  if (codexOk && claudeOk) {
+    console.log('Ambas credenciales guardadas. Puedes cerrar Chrome con `visualizar-r-l stop`.');
+  } else if (codexOk || claudeOk) {
+    console.log('Credenciales parciales guardadas. Inicia sesión en el servicio faltante y ejecuta de nuevo.');
+  } else {
+    console.log('No se extrajeron credenciales. Inicia sesión en chatgpt.com y claude.ai en Chrome.');
+  }
 }
 
 function cleanupSessionFiles() {
@@ -933,6 +1087,9 @@ async function main() {
       break;
     case 'auth':
       switch (subcommand) {
+        case 'grab':
+          await authGrabAll();
+          break;
         case 'set':
           await authSet();
           break;
