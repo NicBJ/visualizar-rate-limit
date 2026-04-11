@@ -6,10 +6,17 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
+import readline from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
+import { stdin as input, stdout as output } from 'node:process';
+import {
+  clearStoredAuth, getAuthFilePath, loadAuth, summarizeAuth, writeStoredAuth,
+  clearStoredClaudeAuth, getClaudeAuthFilePath, loadClaudeAuth, summarizeClaudeAuth, writeStoredClaudeAuth,
+} from '../src/auth-config.mjs';
 
 const APP_NAME = 'visualizar-r-l';
 const URL = 'https://chatgpt.com/codex/settings/usage';
+const CLAUDE_URL = 'https://claude.ai/settings/usage';
 const __filename = fileURLToPath(import.meta.url);
 const SCRIPT_DIR = path.dirname(__filename);
 const PROJECT_ROOT = path.resolve(SCRIPT_DIR, '..');
@@ -35,6 +42,8 @@ const PID_FILE = path.join(stateRoot, 'chrome.pid');
 const LOG_FILE = path.join(stateRoot, 'chrome.log');
 const DEBUG_PORT_FILE = path.join(stateRoot, 'debug-port');
 const DEBUG_HOST = process.env.VRL_DEBUG_HOST || '127.0.0.1';
+const AUTH_FILE = getAuthFilePath(stateRoot);
+const CLAUDE_AUTH_FILE = getClaudeAuthFilePath(stateRoot);
 
 fs.mkdirSync(PROFILE_DIR, { recursive: true });
 
@@ -45,8 +54,21 @@ function die(message) {
 
 function usage() {
   console.log(`Uso:
-  visualizar-r-l               Muestra las dos barras una vez
+  visualizar-r-l               Muestra rate limits de Codex (+ Claude si está configurado)
   visualizar-r-l watch         Refresca continuamente
+  visualizar-r-l auth set      Guarda OAuth token + session ID para Codex
+  visualizar-r-l auth status   Muestra si hay credenciales Codex configuradas
+  visualizar-r-l auth clear    Elimina las credenciales Codex guardadas
+
+  visualizar-r-l claude             Muestra solo rate limits de Claude
+  visualizar-r-l claude watch       Refresca Claude continuamente
+  visualizar-r-l claude auth grab   Extrae sessionKey automáticamente desde Chrome
+  visualizar-r-l claude auth set    Guarda sessionKey manualmente
+  visualizar-r-l claude auth status Muestra si hay credenciales Claude configuradas
+  visualizar-r-l claude auth clear  Elimina las credenciales Claude guardadas
+  visualizar-r-l claude raw         JSON crudo de la API de Claude
+  visualizar-r-l claude debug       JSON crudo con trazas de ejecución
+
   visualizar-r-l login         Abre Chrome en background con perfil persistente
   visualizar-r-l status        Muestra si la sesión en background está activa
   visualizar-r-l stop          Cierra la sesión en background
@@ -55,15 +77,96 @@ function usage() {
   visualizar-r-l debug         Igual que raw, pero con trazas de ejecución
   visualizar-r-l help          Muestra esta ayuda
 
-Variables opcionales:
-  CHROME_BIN           Ruta al binario de Chrome/Chromium
-  VRL_PROFILE_DIR      Directorio de perfil persistente
-  VRL_REFRESH_SECONDS  Segundos entre refresh en modo watch
-  VRL_DEBUG_PORT       Puerto de DevTools para la sesión visible`);
+Variables opcionales (Codex):
+  VRL_ACCESS_TOKEN       OAuth bearer token para la API directa
+  VRL_SESSION_ID         Session ID para la API directa
+  VRL_LANGUAGE           Idioma para headers, por defecto en-US
+  VRL_CLIENT_VERSION     Header opcional oai-client-version
+  VRL_CLIENT_BUILD_NUMBER Header opcional oai-client-build-number
+  VRL_DEVICE_ID          Header opcional oai-device-id
+
+Variables opcionales (Claude):
+  VRL_CLAUDE_SESSION_KEY sessionKey cookie de claude.ai
+  VRL_CLAUDE_ORG_ID      UUID de la organización en claude.ai
+
+Variables generales:
+  CHROME_BIN             Ruta al binario de Chrome/Chromium
+  VRL_PROFILE_DIR        Directorio de perfil persistente
+  VRL_REFRESH_SECONDS    Segundos entre refresh en modo watch
+  VRL_DEBUG_PORT         Puerto de DevTools para la sesión visible`);
 }
 
 function printKv(key, value) {
   console.log(`${key.padEnd(14)} ${value}`);
+}
+
+function hasExplicitAuth() {
+  return Boolean(loadAuth(stateRoot, process.env));
+}
+
+function ensureAvailableAccess(method = 'render') {
+  if (hasExplicitAuth()) return;
+  if (isLoginRunning()) return;
+
+  const action = method === 'watch' ? '`visualizar-r-l watch`' : '`visualizar-r-l`';
+  die(`No hay credenciales configuradas para ${action}. Usa \`visualizar-r-l auth set\` para la API directa o \`visualizar-r-l login\` como fallback legacy.`);
+}
+
+async function promptLine(question) {
+  const rl = readline.createInterface({ input, output });
+  try {
+    return (await rl.question(question)).trim();
+  } finally {
+    rl.close();
+  }
+}
+
+async function promptSecret(question) {
+  return new Promise((resolve, reject) => {
+    const stdin = process.stdin;
+    const stdout = process.stdout;
+    let value = '';
+
+    const cleanup = () => {
+      stdin.removeListener('data', onData);
+      if (stdin.isTTY) stdin.setRawMode(false);
+      stdin.pause();
+      stdout.write('\n');
+    };
+
+    const onData = (chunk) => {
+      const char = String(chunk);
+
+      if (char === '\u0003') {
+        cleanup();
+        reject(new Error('Cancelado por el usuario.'));
+        return;
+      }
+
+      if (char === '\r' || char === '\n') {
+        cleanup();
+        resolve(value.trim());
+        return;
+      }
+
+      if (char === '\u007f' || char === '\b') {
+        if (value.length > 0) {
+          value = value.slice(0, -1);
+          stdout.write('\b \b');
+        }
+        return;
+      }
+
+      value += char;
+      stdout.write('*');
+    };
+
+    stdout.write(question);
+    stdin.resume();
+    stdin.setEncoding('utf8');
+    if (stdin.isTTY) stdin.setRawMode(true);
+    stdin.on('data', onData);
+  });
 }
 
 function readDebugPort() {
@@ -95,6 +198,258 @@ function readWsEndpointFromLog() {
   } catch {
     return '';
   }
+}
+
+async function authSet() {
+  console.log('Se guardarán las credenciales localmente para consultar la API de usage sin abrir Chrome.');
+  console.log(`Archivo: ${AUTH_FILE}`);
+  console.log('');
+
+  const accessToken = await promptSecret('OAuth token: ');
+  if (!accessToken) die('El OAuth token es obligatorio.');
+
+  const sessionId = await promptLine('Session ID: ');
+  if (!sessionId) die('La Session ID es obligatoria.');
+
+  const language = await promptLine('Idioma para headers [en-US]: ');
+  const clientVersion = await promptLine('oai-client-version opcional: ');
+  const clientBuildNumber = await promptLine('oai-client-build-number opcional: ');
+  const deviceId = await promptLine('oai-device-id opcional: ');
+
+  writeStoredAuth(stateRoot, {
+    accessToken,
+    sessionId,
+    language: language || 'en-US',
+    clientVersion,
+    clientBuildNumber,
+    deviceId,
+  });
+
+  console.log('');
+  console.log(`Credenciales guardadas en ${AUTH_FILE}`);
+  console.log('Ahora puedes usar `visualizar-r-l` y `visualizar-r-l watch` sin abrir Chrome.');
+}
+
+function authStatus() {
+  const auth = loadAuth(stateRoot, process.env);
+  const summary = summarizeAuth(auth);
+
+  printKv('Auth file', AUTH_FILE);
+
+  if (!auth || !summary) {
+    printKv('Auth', 'missing');
+    console.log('Configura credenciales con `visualizar-r-l auth set` o variables VRL_ACCESS_TOKEN / VRL_SESSION_ID.');
+    return;
+  }
+
+  printKv('Auth', `ok (${summary.source})`);
+  printKv('Session ID', `***${summary.sessionIdSuffix}`);
+  printKv('Language', summary.language);
+  printKv('Token exp', summary.tokenExpiry || 'unknown');
+  printKv('Client ver', summary.hasClientVersion ? 'set' : 'unset');
+  printKv('Client build', summary.hasClientBuildNumber ? 'set' : 'unset');
+  printKv('Device ID', summary.hasDeviceId ? 'set' : 'unset');
+}
+
+function authClear() {
+  if (clearStoredAuth(stateRoot)) {
+    console.log(`Credenciales eliminadas de ${AUTH_FILE}`);
+    return;
+  }
+
+  console.log('No había credenciales guardadas localmente.');
+}
+
+/* ── Claude auth commands ── */
+
+async function claudeAuthSet() {
+  console.log('Se guardarán las credenciales de Claude localmente para consultar la API de usage.');
+  console.log(`Archivo: ${CLAUDE_AUTH_FILE}`);
+  console.log('');
+  console.log('Obtén tu sessionKey desde las cookies del navegador en claude.ai:');
+  console.log('  1. Abre claude.ai en tu navegador');
+  console.log('  2. Abre DevTools (F12) > Application > Cookies > https://claude.ai');
+  console.log('  3. Copia el valor de la cookie "sessionKey"');
+  console.log('');
+
+  const sessionKey = await promptSecret('sessionKey: ');
+  if (!sessionKey) die('La sessionKey es obligatoria.');
+
+  const orgId = await promptLine('Organization UUID (opcional, se detecta automáticamente): ');
+
+  writeStoredClaudeAuth(stateRoot, {
+    sessionKey,
+    orgId: orgId || '',
+  });
+
+  console.log('');
+  console.log(`Credenciales de Claude guardadas en ${CLAUDE_AUTH_FILE}`);
+  console.log('Ahora puedes usar `visualizar-r-l claude` para ver los rate limits de Claude.');
+}
+
+function claudeAuthStatus() {
+  const auth = loadClaudeAuth(stateRoot, process.env);
+  const summary = summarizeClaudeAuth(auth);
+
+  printKv('Auth file', CLAUDE_AUTH_FILE);
+
+  if (!auth || !summary) {
+    printKv('Auth', 'missing');
+    console.log('Configura credenciales con `visualizar-r-l claude auth set` o la variable VRL_CLAUDE_SESSION_KEY.');
+    return;
+  }
+
+  printKv('Auth', `ok (${summary.source})`);
+  printKv('Session key', `***${summary.sessionKeySuffix}`);
+  printKv('Org ID', summary.hasOrgId ? 'set' : 'auto-detect');
+}
+
+function claudeAuthClear() {
+  if (clearStoredClaudeAuth(stateRoot)) {
+    console.log(`Credenciales de Claude eliminadas de ${CLAUDE_AUTH_FILE}`);
+    return;
+  }
+
+  console.log('No había credenciales de Claude guardadas localmente.');
+}
+
+async function claudeAuthGrab() {
+  console.log('Extrayendo sessionKey de Claude desde la sesión de Chrome...');
+
+  if (!isLoginRunning()) {
+    const browser = findBrowser();
+    if (!browser) die('No encontré Chrome/Chromium. Define CHROME_BIN o ejecuta `visualizar-r-l login` primero.');
+
+    console.log('No hay sesión de Chrome activa. Iniciando una nueva...');
+    console.log('Inicia sesión en claude.ai en la ventana del navegador y luego vuelve a ejecutar este comando.');
+    await launchLogin({ quiet: true });
+    await waitForChromeReady();
+
+    // Navigate to claude.ai in the new browser
+    const puppeteer = (await import('puppeteer-core')).default;
+    const browserInstance = await connectPuppeteer();
+    const page = await browserInstance.newPage();
+    await page.goto('https://claude.ai/settings/usage', { waitUntil: 'domcontentloaded', timeout: 20000 }).catch(() => null);
+    await browserInstance.disconnect();
+
+    console.log('');
+    console.log('Se abrió claude.ai en Chrome. Inicia sesión y luego ejecuta:');
+    console.log('  visualizar-r-l claude auth grab');
+    return;
+  }
+
+  const puppeteer = (await import('puppeteer-core')).default;
+  const browserInstance = await connectPuppeteer();
+
+  // First try to get cookies directly from any existing page on claude.ai
+  const pages = await browserInstance.pages();
+  let targetPage = null;
+
+  for (const p of pages) {
+    const pageUrl = p.url();
+    if (pageUrl.startsWith('https://claude.ai')) {
+      targetPage = p;
+      break;
+    }
+  }
+
+  if (!targetPage) {
+    // Navigate a page to claude.ai to access cookies
+    targetPage = pages[0] || await browserInstance.newPage();
+    console.log('Navegando a claude.ai...');
+    await targetPage.goto('https://claude.ai/settings/usage', { waitUntil: 'domcontentloaded', timeout: 20000 }).catch(() => null);
+
+    // Wait a bit for potential redirects
+    await wait(2000);
+
+    const currentUrl = targetPage.url();
+    if (!currentUrl.startsWith('https://claude.ai')) {
+      console.log('');
+      console.log(`La página actual es: ${currentUrl}`);
+      console.log('Parece que no estás logueado en claude.ai.');
+      console.log('Inicia sesión en el navegador y luego vuelve a ejecutar:');
+      console.log('  visualizar-r-l claude auth grab');
+      await browserInstance.disconnect();
+      return;
+    }
+  }
+
+  // Extract cookies using CDP
+  const client = await targetPage.createCDPSession();
+  const { cookies } = await client.send('Network.getAllCookies');
+  const sessionKeyCookie = cookies.find((c) => c.name === 'sessionKey' && c.domain.includes('claude.ai'));
+
+  await browserInstance.disconnect();
+
+  if (!sessionKeyCookie || !sessionKeyCookie.value) {
+    console.error('No encontré la cookie sessionKey en claude.ai.');
+    console.error('Asegúrate de estar logueado en claude.ai en el navegador.');
+    console.error('');
+    console.error('Alternativa manual: `visualizar-r-l claude auth set`');
+    process.exit(2);
+  }
+
+  const sessionKey = sessionKeyCookie.value;
+  console.log(`sessionKey encontrada (***${sessionKey.slice(-8)})`);
+
+  // Try to auto-detect orgId
+  let orgId = '';
+  try {
+    const orgResponse = await fetch('https://claude.ai/api/organizations', {
+      headers: {
+        accept: 'application/json',
+        'content-type': 'application/json',
+        cookie: `sessionKey=${sessionKey}`,
+        'user-agent': 'visualizar-rate-limit/0.2.0',
+      },
+    });
+
+    if (orgResponse.ok) {
+      const orgs = await orgResponse.json();
+      if (Array.isArray(orgs) && orgs.length > 0) {
+        orgId = orgs[0].uuid || orgs[0].id || '';
+        if (orgId) console.log(`Organización detectada: ${orgs[0].name || orgId}`);
+      }
+    }
+  } catch {
+    // orgId auto-detect failed, will try later at fetch time
+  }
+
+  writeStoredClaudeAuth(stateRoot, { sessionKey, orgId });
+
+  console.log('');
+  console.log(`Credenciales de Claude guardadas en ${CLAUDE_AUTH_FILE}`);
+  console.log('Ahora puedes usar `visualizar-r-l claude` para ver los rate limits de Claude.');
+}
+
+async function connectPuppeteer() {
+  const puppeteer = (await import('puppeteer-core')).default;
+  const debugPort = readDebugPort();
+
+  const wsEndpoint = readWsEndpointFromLog();
+  if (wsEndpoint) {
+    try {
+      return await puppeteer.connect({ browserWSEndpoint: wsEndpoint, defaultViewport: null });
+    } catch {}
+  }
+
+  const browserURLs = [
+    `http://${DEBUG_HOST}:${debugPort}`,
+    `http://127.0.0.1:${debugPort}`,
+    `http://[::1]:${debugPort}`,
+  ];
+
+  for (const browserURL of [...new Set(browserURLs)]) {
+    try {
+      return await puppeteer.connect({ browserURL, defaultViewport: null });
+    } catch {}
+  }
+
+  throw new Error(`No pude conectar al navegador en ${DEBUG_HOST}:${debugPort}`);
+}
+
+function hasClaudeAuth() {
+  return Boolean(loadClaudeAuth(stateRoot, process.env));
 }
 
 function cleanupSessionFiles() {
@@ -219,17 +574,18 @@ function isLoginRunning() {
 
 function runHelper(mode, extraArgs = []) {
   const browser = findBrowser();
-  if (!browser) die('No encontré Chrome/Chromium. Define CHROME_BIN.');
   const debugPort = readDebugPort();
 
   const env = {
     ...process.env,
-    CHROME_BIN: browser,
+    ...(browser ? { CHROME_BIN: browser } : {}),
     VRL_PROFILE_DIR: PROFILE_DIR,
     VRL_URL: URL,
     VRL_DEBUG_PORT: debugPort,
     VRL_DEBUG_HOST: DEBUG_HOST,
     VRL_CHROME_LOG_FILE: LOG_FILE,
+    VRL_STATE_ROOT: stateRoot,
+    ...(process.stdout.isTTY ? { VRL_FORCE_COLOR: '1' } : {}),
   };
 
   const result = spawnSync(process.execPath, [path.join(PROJECT_ROOT, 'src', 'fetch-usage.mjs'), mode, ...extraArgs], {
@@ -241,6 +597,37 @@ function runHelper(mode, extraArgs = []) {
   if (result.stdout) process.stdout.write(result.stdout);
   if (result.stderr) process.stderr.write(result.stderr);
   if (typeof result.status === 'number') process.exitCode = result.status;
+
+  return {
+    ok: result.status === 0,
+    stdout: result.stdout || '',
+    stderr: result.stderr || '',
+    status: result.status ?? 1,
+  };
+}
+
+function runClaudeHelper(mode, extraArgs = []) {
+  const browser = findBrowser();
+  const debugPort = readDebugPort();
+
+  const env = {
+    ...process.env,
+    ...(browser ? { CHROME_BIN: browser } : {}),
+    VRL_STATE_ROOT: stateRoot,
+    VRL_DEBUG_PORT: debugPort,
+    VRL_DEBUG_HOST: DEBUG_HOST,
+    VRL_CHROME_LOG_FILE: LOG_FILE,
+    ...(process.stdout.isTTY ? { VRL_FORCE_COLOR: '1' } : {}),
+  };
+
+  const result = spawnSync(process.execPath, [path.join(PROJECT_ROOT, 'src', 'fetch-claude-usage.mjs'), mode, ...extraArgs], {
+    stdio: ['inherit', 'pipe', 'pipe'],
+    env,
+    encoding: 'utf8',
+  });
+
+  if (result.stdout) process.stdout.write(result.stdout);
+  if (result.stderr) process.stderr.write(result.stderr);
 
   return {
     ok: result.status === 0,
@@ -363,6 +750,8 @@ function stopLogin() {
 
 function doctor() {
   const browser = findBrowser();
+  const auth = summarizeAuth(loadAuth(stateRoot, process.env));
+  const claudeAuth = summarizeClaudeAuth(loadClaudeAuth(stateRoot, process.env));
   const nodeBin = process.execPath || 'missing';
   const npmBin = spawnSync(IS_WINDOWS ? 'where' : 'which', ['npm'], { encoding: 'utf8' });
 
@@ -373,6 +762,8 @@ function doctor() {
   printKv('Node', nodeBin);
   printKv('npm', npmBin.status === 0 ? npmBin.stdout.split(/\r?\n/)[0].trim() : 'missing');
   printKv('Platform', process.platform);
+  printKv('Auth (Codex)', auth ? `ok (${auth.source})` : 'missing');
+  printKv('Auth (Claude)', claudeAuth ? `ok (${claudeAuth.source})` : 'missing');
   printKv('DevTools', `${DEBUG_HOST}:${readDebugPort()}`);
   printKv('package.json', fs.existsSync(path.join(PROJECT_ROOT, 'package.json')) ? 'ok' : 'missing');
   printKv('puppeteer', fs.existsSync(path.join(PROJECT_ROOT, 'node_modules', 'puppeteer-core')) ? 'ok' : 'missing');
@@ -380,12 +771,17 @@ function doctor() {
 }
 
 async function runOnce() {
-  await ensureLoginSession();
+  ensureAvailableAccess('render');
   const result = runHelper('render');
   if (!result.ok) process.exit(result.status);
+
+  if (hasClaudeAuth()) {
+    console.log('');
+    runClaudeHelper('render');
+  }
 }
 
-async function watchMode() {
+async function claudeWatchMode() {
   let firstRender = true;
   process.env.VRL_FORCE_COLOR = '1';
 
@@ -404,24 +800,18 @@ async function watchMode() {
   });
 
   while (true) {
-    const browser = findBrowser();
-    if (!browser) die('No encontré Chrome/Chromium. Define CHROME_BIN.');
-    await ensureLoginSession({ announce: !firstRender });
-
-    const env = {
+    const claudeEnv = {
       ...process.env,
-      CHROME_BIN: browser,
-      VRL_PROFILE_DIR: PROFILE_DIR,
-      VRL_URL: URL,
+      VRL_FORCE_COLOR: '1',
+      VRL_STATE_ROOT: stateRoot,
       VRL_DEBUG_PORT: readDebugPort(),
       VRL_DEBUG_HOST: DEBUG_HOST,
       VRL_CHROME_LOG_FILE: LOG_FILE,
-      VRL_FORCE_COLOR: '1',
     };
 
-    const result = spawnSync(process.execPath, [path.join(PROJECT_ROOT, 'src', 'fetch-usage.mjs'), 'render'], {
+    const result = spawnSync(process.execPath, [path.join(PROJECT_ROOT, 'src', 'fetch-claude-usage.mjs'), 'render'], {
       stdio: ['inherit', 'pipe', 'pipe'],
-      env,
+      env: claudeEnv,
       encoding: 'utf8',
     });
 
@@ -442,8 +832,90 @@ async function watchMode() {
   }
 }
 
+async function watchMode() {
+  let firstRender = true;
+  ensureAvailableAccess('watch');
+  process.env.VRL_FORCE_COLOR = '1';
+
+  const restoreCursor = () => {
+    process.stdout.write('\x1b[?25h');
+  };
+
+  process.on('exit', restoreCursor);
+  process.on('SIGINT', () => {
+    restoreCursor();
+    process.exit(130);
+  });
+  process.on('SIGTERM', () => {
+    restoreCursor();
+    process.exit(143);
+  });
+
+  const showClaude = hasClaudeAuth();
+
+  while (true) {
+    const browser = findBrowser();
+
+    const codexEnv = {
+      ...process.env,
+      ...(browser ? { CHROME_BIN: browser } : {}),
+      VRL_PROFILE_DIR: PROFILE_DIR,
+      VRL_URL: URL,
+      VRL_DEBUG_PORT: readDebugPort(),
+      VRL_DEBUG_HOST: DEBUG_HOST,
+      VRL_CHROME_LOG_FILE: LOG_FILE,
+      VRL_FORCE_COLOR: '1',
+      VRL_STATE_ROOT: stateRoot,
+    };
+
+    const codexResult = spawnSync(process.execPath, [path.join(PROJECT_ROOT, 'src', 'fetch-usage.mjs'), 'render'], {
+      stdio: ['inherit', 'pipe', 'pipe'],
+      env: codexEnv,
+      encoding: 'utf8',
+    });
+
+    let frame = `${codexResult.stdout || ''}${codexResult.stderr || ''}`;
+
+    if (showClaude) {
+      const claudeEnv = {
+        ...process.env,
+        VRL_FORCE_COLOR: '1',
+        VRL_STATE_ROOT: stateRoot,
+      };
+
+      const claudeResult = spawnSync(process.execPath, [path.join(PROJECT_ROOT, 'src', 'fetch-claude-usage.mjs'), 'render'], {
+        stdio: ['inherit', 'pipe', 'pipe'],
+        env: claudeEnv,
+        encoding: 'utf8',
+      });
+
+      if (claudeResult.status === 0) {
+        frame += `\n${claudeResult.stdout || ''}`;
+      } else {
+        frame += `\n${claudeResult.stdout || ''}${claudeResult.stderr || ''}`;
+      }
+    }
+
+    if (codexResult.status === 0) {
+      if (firstRender) {
+        firstRender = false;
+        process.stdout.write(`\x1b[?25l\x1b[2J\x1b[H${frame}`);
+      } else {
+        process.stdout.write(`\x1b[H\x1b[J${frame}`);
+      }
+    } else {
+      process.stderr.write(`\x1b[H\x1b[J${frame}\n\nReintentando en ${REFRESH_SECONDS}s...\n`);
+    }
+
+    await new Promise((resolve) => setTimeout(resolve, REFRESH_SECONDS * 1000));
+  }
+}
+
 async function main() {
-  switch (process.argv[2] || '') {
+  const command = process.argv[2] || '';
+  const subcommand = process.argv[3] || '';
+
+  switch (command) {
     case '':
       await runOnce();
       break;
@@ -459,15 +931,85 @@ async function main() {
     case 'stop':
       stopLogin();
       break;
+    case 'auth':
+      switch (subcommand) {
+        case 'set':
+          await authSet();
+          break;
+        case 'status':
+          authStatus();
+          break;
+        case 'clear':
+          authClear();
+          break;
+        default:
+          usage();
+          process.exit(1);
+      }
+      break;
+    case 'claude': {
+      const claudeSub = subcommand;
+      const claudeSub2 = process.argv[4] || '';
+
+      switch (claudeSub) {
+        case '':
+          if (!hasClaudeAuth()) {
+            die('No hay credenciales de Claude configuradas. Usa `visualizar-r-l claude auth set`.');
+          }
+          runClaudeHelper('render');
+          break;
+        case 'watch':
+          if (!hasClaudeAuth()) {
+            die('No hay credenciales de Claude configuradas. Usa `visualizar-r-l claude auth set`.');
+          }
+          await claudeWatchMode();
+          break;
+        case 'auth':
+          switch (claudeSub2) {
+            case 'set':
+              await claudeAuthSet();
+              break;
+            case 'grab':
+              await claudeAuthGrab();
+              break;
+            case 'status':
+              claudeAuthStatus();
+              break;
+            case 'clear':
+              claudeAuthClear();
+              break;
+            default:
+              usage();
+              process.exit(1);
+          }
+          break;
+        case 'raw':
+          if (!hasClaudeAuth()) {
+            die('No hay credenciales de Claude configuradas. Usa `visualizar-r-l claude auth set`.');
+          }
+          process.exit(runClaudeHelper('raw').status);
+          break;
+        case 'debug':
+          if (!hasClaudeAuth()) {
+            die('No hay credenciales de Claude configuradas. Usa `visualizar-r-l claude auth set`.');
+          }
+          process.exit(runClaudeHelper('raw', ['--debug']).status);
+          break;
+        default:
+          usage();
+          process.exit(1);
+      }
+      break;
+    }
     case 'doctor':
       doctor();
       break;
     case 'raw':
-      await ensureLoginSession();
+      ensureAvailableAccess('raw');
       process.exit(runHelper('raw').status);
       break;
     case 'debug':
-      await ensureLoginSession();
+      ensureAvailableAccess('debug');
       process.exit(runHelper('raw', ['--debug']).status);
       break;
     case 'help':

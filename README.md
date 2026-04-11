@@ -2,17 +2,16 @@
 
 ![Banner de visualizar-r-l](banner_visualizar.png)
 
-Una CLI liviana para ver los rate limits de Codex sin salir de la terminal. Si eres de los que revisan su uso con `tmux`, `weechat` o cualquier terminal de la vieja escuela, este mini panel te da dos barras limpias y un `watch` para mantener el pulso del consumo.
+Una CLI liviana para ver los rate limits de **Codex** y **Claude/Anthropic** sin salir de la terminal. Si eres de los que revisan su uso con `tmux`, `weechat` o cualquier terminal de la vieja escuela, este mini panel te da barras limpias y un `watch` para mantener el pulso del consumo.
 
 ## Qué se ve
 
-![Ejemplo de uso de visualizar-r-l](example.png)
+![Ejemplo de uso de visualizar-r-l](ejemplo2.png)
 
-1. **Dos ventanas**: carga de 5h y semanal con porcentajes coloreados (verde/amarillo/rojo según urgencia).
-2. **Reset automático**: el parser extrae etiquetas como `Reset:` y muestra cuándo se renueva cada cuota.
-3. **Modo `watch`**: refresca el panel cada `45s` y usa la sesión de Chrome que ya tienes abierta para evitar bloqueos anti-bot.
-
-De momento solo funciona con `chatgpt.com/codex/settings/usage`. Próximamente integraré otras plataformas (Anthropic, Gemini, etc.) manteniendo el mismo enfoque simple y terminal-first.
+1. **Codex**: ventanas de 5h y semanal con colores verde/amarillo/rojo.
+2. **Claude**: ventanas de 5h, semanal y por modelo con colores naranja/amarillo/rojo.
+3. **Reset inline**: cada barra muestra cuándo se renueva la cuota.
+4. **Modo `watch`**: refresca el panel cada `45s` automáticamente.
 
 ## Instalación
 
@@ -22,49 +21,96 @@ De momento solo funciona con `chatgpt.com/codex/settings/usage`. Próximamente i
 npm install -g visualizar-rate-limit
 ```
 
-Este es el camino recomendado en Linux, macOS, Windows `cmd` y PowerShell. `npm` crea el comando `visualizar-r-l` con el shim correcto para cada sistema.
-
 ### Desde git
 
 ```bash
 git clone git@github.com:NicBJ/visualizar-rate-limit.git
 cd visualizar-rate-limit
-./scripts/install.sh
+npm install -g .
 ```
-
-La ruta desde git está pensada para entornos con `bash` disponibles, por ejemplo Linux, macOS o WSL.
 
 ## Flujo básico
 
-1. `visualizar-r-l login`: abre Chrome en background con DevTools remoto y deja la página de usage cargada.
-2. `visualizar-r-l`: muestra las barras una vez.
-3. `visualizar-r-l watch`: monitorea cada 45 segundos.
+### Codex (ChatGPT/OpenAI)
 
-Rodea `watch` con `VRL_REFRESH_SECONDS=15` si necesitas un refresco más agresivo.
-
-## Comandos útiles
-
-```
-visualizar-r-l login
-visualizar-r-l status
-visualizar-r-l stop
-visualizar-r-l watch
-visualizar-r-l raw
-visualizar-r-l debug
-visualizar-r-l doctor
+```bash
+visualizar-r-l auth set           # Guarda OAuth token + session ID
+visualizar-r-l                    # Muestra las barras una vez
+visualizar-r-l watch              # Monitorea cada 45 segundos
 ```
 
-`status` y `stop` controlan la sesión en background; `doctor` verifica dependencias; `debug` imprime trazas en caso de parsing extraño.
+Alternativa legacy con Chrome:
 
-## Personalización
+```bash
+visualizar-r-l login              # Abre Chrome en background
+visualizar-r-l                    # Usa la sesión del navegador
+```
 
-- `CHROME_BIN`: forzar un binario distinto.
-- `VRL_PROFILE_DIR`: guarda sesiones en otra carpeta.
-- `VRL_DEBUG_PORT`: cambia el puerto DevTools si 9223 está en uso.
-- `VRL_REFRESH_SECONDS`: intervalo del modo `watch`.
+### Claude (Anthropic)
 
-## Próximos pasos
+```bash
+visualizar-r-l login              # Abre Chrome en background (si no está corriendo)
+visualizar-r-l claude auth grab   # Extrae sessionKey automáticamente desde Chrome
+visualizar-r-l claude             # Muestra rate limits de Claude
+visualizar-r-l claude watch       # Monitorea Claude cada 45 segundos
+```
 
-1. Añadir soporte para Anthropic y Gemini (manteniendo extractor basado en sesión real).
-2. Agregar tests que validen el parser con HTML de ejemplo.
-3. Publicar releases en npm y crear un `CHANGELOG.md`.
+Alternativa manual:
+
+```bash
+visualizar-r-l claude auth set    # Pega la sessionKey manualmente
+```
+
+### Vista combinada
+
+Si tienes ambos configurados, `visualizar-r-l` y `visualizar-r-l watch` muestran Codex + Claude juntos.
+
+## Todos los comandos
+
+```
+visualizar-r-l                     Codex (+ Claude si está configurado)
+visualizar-r-l watch               Refresh continuo
+visualizar-r-l auth set            Credenciales Codex
+visualizar-r-l auth status         Estado auth Codex
+visualizar-r-l auth clear          Borrar auth Codex
+
+visualizar-r-l claude              Solo Claude
+visualizar-r-l claude watch        Refresh continuo Claude
+visualizar-r-l claude auth grab    Extrae sessionKey desde Chrome
+visualizar-r-l claude auth set     Credenciales Claude manual
+visualizar-r-l claude auth status  Estado auth Claude
+visualizar-r-l claude auth clear   Borrar auth Claude
+
+visualizar-r-l login               Chrome en background
+visualizar-r-l status              Estado de la sesión Chrome
+visualizar-r-l stop                Cierra Chrome background
+visualizar-r-l doctor              Verifica dependencias
+visualizar-r-l raw / debug         JSON crudo / con trazas
+visualizar-r-l help                Ayuda
+```
+
+## Variables de entorno
+
+### Codex
+
+| Variable | Descripción |
+|---|---|
+| `VRL_ACCESS_TOKEN` | OAuth bearer token |
+| `VRL_SESSION_ID` | Session ID |
+| `VRL_LANGUAGE` | Idioma para headers (default `en-US`) |
+
+### Claude
+
+| Variable | Descripción |
+|---|---|
+| `VRL_CLAUDE_SESSION_KEY` | Cookie `sessionKey` de claude.ai |
+| `VRL_CLAUDE_ORG_ID` | UUID de la organización (auto-detectado) |
+
+### Generales
+
+| Variable | Descripción |
+|---|---|
+| `CHROME_BIN` | Ruta al binario de Chrome/Chromium |
+| `VRL_PROFILE_DIR` | Directorio de perfil persistente |
+| `VRL_DEBUG_PORT` | Puerto DevTools (default `9223`) |
+| `VRL_REFRESH_SECONDS` | Intervalo del modo watch (default `45`) |

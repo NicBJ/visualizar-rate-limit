@@ -1,7 +1,7 @@
 {
   "name": "visualizar-rate-limit",
-  "version": "0.1.6",
-  "description": "TUI para ver el rate limit de Codex desde chatgpt.com/codex/settings/usage",
+  "version": "0.2.0",
+  "description": "TUI para ver los rate limits de Codex y Claude/Anthropic desde la terminal",
   "type": "module",
   "bin": {
     "visualizar-r-l": "./bin/visualizar-r-l"
@@ -13,7 +13,8 @@
     "README.md",
     "LICENSE",
     "banner_visualizar.png",
-    "example.png"
+    "example.png",
+    "ejemplo2.png"
   ],
   "scripts": {
     "doctor": "node ./src/fetch-usage.mjs raw --debug",
@@ -22,6 +23,8 @@
   "keywords": [
     "codex",
     "chatgpt",
+    "claude",
+    "anthropic",
     "tui",
     "rate-limit",
     "cli",

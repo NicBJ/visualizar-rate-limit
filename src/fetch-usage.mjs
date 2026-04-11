@@ -3,6 +3,7 @@
 import fs from 'node:fs';
 import process from 'node:process';
 import puppeteer from 'puppeteer-core';
+import { loadAuth, summarizeAuth } from './auth-config.mjs';
 
 const mode = process.argv[2] || 'render';
 const debug = process.argv.includes('--debug') || process.env.VRL_DEBUG === '1';
@@ -10,21 +11,12 @@ const forceColor = process.env.VRL_FORCE_COLOR === '1';
 const url = process.env.VRL_URL || 'https://chatgpt.com/codex/settings/usage';
 const browserPath = process.env.CHROME_BIN;
 const userDataDir = process.env.VRL_PROFILE_DIR;
+const stateRoot = process.env.VRL_STATE_ROOT || '';
 const debugHost = process.env.VRL_DEBUG_HOST || '127.0.0.1';
 const debugPort = process.env.VRL_DEBUG_PORT || '9223';
 const chromeLogFile = process.env.VRL_CHROME_LOG_FILE || '';
 const automationMarker = '_visualizar_rl=1';
 const automationUrl = `https://chatgpt.com/?${automationMarker}`;
-
-if (!browserPath) {
-  console.error('No encontré Chrome/Chromium. Define CHROME_BIN o usa el wrapper.');
-  process.exit(1);
-}
-
-if (!userDataDir) {
-  console.error('VRL_PROFILE_DIR no está definido.');
-  process.exit(1);
-}
 
 function logDebug(message) {
   if (debug) console.error(`[debug] ${message}`);
@@ -261,6 +253,21 @@ function normalizeUsageWindows(usageJson) {
   return deduped.slice(0, 2);
 }
 
+function formatResetShort(timestampSeconds) {
+  if (!Number.isFinite(timestampSeconds) || timestampSeconds <= 0) return '';
+
+  const resetDate = new Date(timestampSeconds * 1000);
+  const now = new Date();
+  const sameDay = resetDate.toDateString() === now.toDateString();
+
+  if (sameDay) {
+    return resetDate.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true });
+  }
+
+  return resetDate.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })
+    + ' ' + resetDate.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true });
+}
+
 function renderSnapshot(snapshot) {
   if (!snapshot.windows.length) {
     console.error('No encontré ventanas de uso válidas en /backend-api/wham/usage.');
@@ -268,18 +275,13 @@ function renderSnapshot(snapshot) {
     process.exit(3);
   }
 
-  const header = `${'='.repeat(16)} Codex Rate Limit ${'='.repeat(16)}`;
-  console.log(header);
-  console.log(`Actualizado: ${formatUpdatedAt()}`);
-  console.log('');
+  console.log(`\x1b[1m── Codex ──\x1b[0m ${formatUpdatedAt()}`);
 
   for (const item of snapshot.windows) {
     const bar = renderBar(item.percent);
     const pct = colorize(item.percent, `${String(item.percent).padStart(3, ' ')}%`);
-    console.log(`${item.label.padEnd(16)} ${pct} ${bar}`);
-    if (item.detail) console.log(`Detalle: ${item.detail}`);
-    if (item.reset) console.log(`Reset: ${item.reset}`);
-    console.log('');
+    const reset = item.resetAt ? `  reset ${formatResetShort(item.resetAt)}` : '';
+    console.log(`${item.label.padEnd(16)} ${pct} ${bar}${reset}`);
   }
 }
 
@@ -296,12 +298,77 @@ function sanitizeJsonResult(result) {
 
 function buildRawOutput(snapshot) {
   return {
-    source: 'backend-api/wham/usage',
+    source: snapshot.source || 'unknown',
     context: snapshot.context,
     session: snapshot.session,
     usage: sanitizeJsonResult(snapshot.usage),
     breakdown: sanitizeJsonResult(snapshot.breakdown),
     windows: snapshot.windows,
+  };
+}
+
+async function parseJsonResponse(response) {
+  const text = await response.text();
+  let json = null;
+
+  try {
+    json = JSON.parse(text);
+  } catch {}
+
+  return {
+    ok: response.ok,
+    status: response.status,
+    json,
+    error: response.ok ? null : text.slice(0, 1000),
+  };
+}
+
+function buildApiHeaders(auth, targetPath) {
+  return {
+    accept: '*/*',
+    authorization: `Bearer ${auth.accessToken}`,
+    'oai-session-id': auth.sessionId,
+    'oai-language': auth.language || 'en-US',
+    referer: url,
+    'x-openai-target-path': targetPath,
+    'x-openai-target-route': targetPath,
+    ...(auth.clientVersion ? { 'oai-client-version': auth.clientVersion } : {}),
+    ...(auth.clientBuildNumber ? { 'oai-client-build-number': auth.clientBuildNumber } : {}),
+    ...(auth.deviceId ? { 'oai-device-id': auth.deviceId } : {}),
+  };
+}
+
+async function fetchBackendJsonDirect(pathname, auth) {
+  const response = await fetch(`https://chatgpt.com${pathname}`, {
+    headers: buildApiHeaders(auth, pathname),
+  });
+
+  return parseJsonResponse(response);
+}
+
+async function fetchDirectSnapshot(auth, { includeBreakdown = false } = {}) {
+  const authSummary = summarizeAuth(auth);
+  const usage = await fetchBackendJsonDirect('/backend-api/wham/usage', auth);
+  const breakdown = includeBreakdown
+    ? await fetchBackendJsonDirect('/backend-api/wham/usage/daily-token-usage-breakdown', auth)
+    : null;
+
+  return {
+    source: 'direct-api',
+    context: {
+      href: url,
+      title: 'Codex',
+      language: auth.language || 'en-US',
+    },
+    session: {
+      ok: true,
+      status: 200,
+      json: authSummary,
+      error: null,
+    },
+    usage,
+    breakdown,
+    windows: normalizeUsageWindows(usage.json),
   };
 }
 
@@ -496,6 +563,7 @@ async function fetchStructuredSnapshot(page, { includeBreakdown = false } = {}) 
   }, { includeBreakdown });
 
   return {
+    source: 'browser-session',
     ...payload,
     windows: normalizeUsageWindows(payload.usage?.json),
   };
@@ -510,14 +578,33 @@ try {
     process.exit(124);
   }, 20000);
 
-  logDebug(`Conectando a Chrome en ${debugHost}:${debugPort}`);
-  browser = await connectToBrowser();
-  logDebug('Conexión establecida');
+  const explicitAuth = loadAuth(stateRoot, process.env);
+  let snapshot;
 
-  const page = await ensureAutomationPage(browser);
-  await ensureSameOriginPage(page);
+  if (explicitAuth) {
+    logDebug(`Usando credenciales explícitas (${explicitAuth.source}) para consultar la API directa`);
+    snapshot = await fetchDirectSnapshot(explicitAuth, { includeBreakdown: mode === 'raw' });
+  } else {
+    if (!browserPath) {
+      console.error('No hay credenciales configuradas para la API directa.');
+      console.error('Ejecuta `visualizar-r-l auth set` o define VRL_ACCESS_TOKEN y VRL_SESSION_ID.');
+      process.exit(2);
+    }
 
-  const snapshot = await fetchStructuredSnapshot(page, { includeBreakdown: mode === 'raw' });
+    if (!userDataDir) {
+      console.error('VRL_PROFILE_DIR no está definido para el modo browser fallback.');
+      process.exit(2);
+    }
+
+    logDebug(`Conectando a Chrome en ${debugHost}:${debugPort}`);
+    browser = await connectToBrowser();
+    logDebug('Conexión establecida');
+
+    const page = await ensureAutomationPage(browser);
+    await ensureSameOriginPage(page);
+
+    snapshot = await fetchStructuredSnapshot(page, { includeBreakdown: mode === 'raw' });
+  }
 
   logDebug(`Contexto: ${snapshot.context?.href || 'sin-url'} :: ${snapshot.context?.title || 'sin-titulo'}`);
   logDebug(`Session status: ${snapshot.session?.status ?? 'unknown'}`);
@@ -535,6 +622,9 @@ try {
   if (!snapshot.usage?.ok || !snapshot.usage?.json) {
     console.error('No pude consultar /backend-api/wham/usage con la sesión actual.');
     console.error(`HTTP status: ${snapshot.usage?.status ?? 'unknown'}`);
+    if (snapshot.source === 'direct-api') {
+      console.error('Verifica que el OAuth token y la Session ID sigan vigentes con `visualizar-r-l auth set`.');
+    }
     if (snapshot.context?.href) console.error(`URL actual: ${snapshot.context.href}`);
     if (snapshot.context?.title) console.error(`Título: ${snapshot.context.title}`);
     process.exit(2);
