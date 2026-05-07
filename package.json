@@ -1,6 +1,6 @@
 {
   "name": "visualizar-rate-limit",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "TUI para ver los rate limits de Codex y Claude/Anthropic desde la terminal",
   "type": "module",
   "bin": {

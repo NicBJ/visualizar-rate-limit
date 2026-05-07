@@ -33,15 +33,71 @@ function colorize(percent, value) {
   return `\x1b[32m${value}\x1b[0m`;
 }
 
-function getBarWidth() {
-  if (!process.stdout.isTTY) return 38;
-
-  const columns = process.stdout.columns || 80;
-  const reservedWidth = 24;
-  return clamp(columns - reservedWidth, 10, 60);
+function getTerminalColumns() {
+  if (process.stdout.isTTY && process.stdout.columns) return process.stdout.columns;
+  const envCols = Number(process.env.VRL_TERM_COLS);
+  if (Number.isFinite(envCols) && envCols > 0) return envCols;
+  return 80;
 }
 
-function renderBar(percent, width = getBarWidth()) {
+function truncate(str, max) {
+  if (max <= 0) return '';
+  if (str.length <= max) return str;
+  if (max === 1) return str.slice(0, 1);
+  return str.slice(0, max - 1) + '…';
+}
+
+function computeLayout(rows) {
+  const columns = Math.max(20, getTerminalColumns());
+  const percentWidth = 4;
+  const maxBarWidth = 40;
+
+  const maxLabel = rows.reduce((m, r) => Math.max(m, r.label.length), 0);
+  const maxRel = rows.reduce((m, r) => Math.max(m, r.relText ? r.relText.length : 0), 0);
+  const maxAbs = rows.reduce((m, r) => Math.max(m, r.absText ? r.absText.length : 0), 0);
+
+  if (columns < 22) {
+    return {
+      columns,
+      labelWidth: Math.max(4, columns - percentWidth - 1),
+      percentWidth, barWidth: 0, timeWidth: 0, timeMode: 'none', compact: true,
+    };
+  }
+
+  let labelWidth = Math.min(maxLabel, Math.max(6, Math.floor(columns * 0.3)));
+  let timeMode = 'both';
+  let timeWidth = maxRel + (maxAbs > 0 ? 3 + maxAbs : 0);
+
+  const fitBar = () => columns - labelWidth - percentWidth - timeWidth - (timeWidth > 0 ? 3 : 2);
+  let barWidth = fitBar();
+
+  if (barWidth < 14 && timeMode === 'both') {
+    timeMode = 'rel';
+    timeWidth = maxRel;
+    barWidth = fitBar();
+  }
+  if (barWidth < 8 && timeMode === 'rel') {
+    timeMode = 'none';
+    timeWidth = 0;
+    barWidth = fitBar();
+  }
+  if (barWidth < 6) {
+    labelWidth = Math.max(4, columns - percentWidth - 6 - 2);
+    barWidth = fitBar();
+  }
+
+  barWidth = Math.max(4, Math.min(maxBarWidth, barWidth));
+
+  const used = labelWidth + percentWidth + barWidth + timeWidth + (timeWidth > 0 ? 3 : 2);
+  const surplus = columns - used;
+  if (surplus > 0 && labelWidth < maxLabel) {
+    labelWidth += Math.min(surplus, maxLabel - labelWidth);
+  }
+
+  return { columns, labelWidth, percentWidth, barWidth, timeWidth, timeMode, compact: false };
+}
+
+function renderBar(percent, width) {
   const filled = Math.round((percent / 100) * width);
   const empty = Math.max(0, width - filled);
   const bar = `${'█'.repeat(filled)}${'░'.repeat(empty)}`;
@@ -62,13 +118,9 @@ function formatTimestamp(timestampSeconds, locale = 'en-US') {
 }
 
 function formatUpdatedAt() {
-  return new Date().toLocaleString('es-CL', {
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
+  return new Date().toLocaleTimeString('es-CL', {
     hour: '2-digit',
     minute: '2-digit',
-    second: '2-digit',
     hour12: false,
   });
 }
@@ -268,6 +320,40 @@ function formatResetShort(timestampSeconds) {
     + ' ' + resetDate.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true });
 }
 
+function formatResetUntil(timestampSeconds) {
+  if (!Number.isFinite(timestampSeconds) || timestampSeconds <= 0) return '';
+
+  const diff = timestampSeconds - Date.now() / 1000;
+  if (diff <= 0) return '';
+
+  const minutes = diff / 60;
+  if (minutes < 60) return `in ${Math.max(1, Math.round(minutes))}m`;
+
+  const hours = diff / 3600;
+  if (hours < 24) {
+    const h = Math.floor(hours);
+    const m = Math.round((hours - h) * 60);
+    return m === 0 || h >= 5 ? `in ${h}h` : `in ${h}h ${m}m`;
+  }
+
+  const totalHours = Math.round(hours);
+  const days = Math.floor(totalHours / 24);
+  const remHours = totalHours - days * 24;
+  return remHours === 0 ? `in ${days}d` : `in ${days}d ${remHours}h`;
+}
+
+const TINY_THRESHOLD = 50;
+
+function renderTiny(headerLine, windows) {
+  const columns = Math.max(20, getTerminalColumns());
+  const worst = windows.reduce((min, w) => (w.percent < min.percent ? w : min));
+  const barWidth = Math.max(6, columns - 2);
+  const bar = renderBar(worst.percent, barWidth);
+  const pct = colorize(worst.percent, `${worst.percent}%`);
+  console.log(`${headerLine} ${pct}`);
+  console.log(`[${bar}]`);
+}
+
 function renderSnapshot(snapshot) {
   if (!snapshot.windows.length) {
     console.error('No encontré ventanas de uso válidas en /backend-api/wham/usage.');
@@ -275,13 +361,49 @@ function renderSnapshot(snapshot) {
     process.exit(3);
   }
 
-  console.log(`\x1b[1m── Codex ──\x1b[0m ${formatUpdatedAt()}`);
+  const useColor = process.stdout.isTTY || forceColor;
+  const header = useColor ? '\x1b[1mCodex\x1b[0m' : 'Codex';
 
-  for (const item of snapshot.windows) {
-    const bar = renderBar(item.percent);
-    const pct = colorize(item.percent, `${String(item.percent).padStart(3, ' ')}%`);
-    const reset = item.resetAt ? `  reset ${formatResetShort(item.resetAt)}` : '';
-    console.log(`${item.label.padEnd(16)} ${pct} ${bar}${reset}`);
+  if (getTerminalColumns() < TINY_THRESHOLD) {
+    renderTiny(header, snapshot.windows);
+    return;
+  }
+
+  const rows = snapshot.windows.map((item) => ({
+    label: item.label,
+    percent: item.percent,
+    relText: item.resetAt ? formatResetUntil(item.resetAt) : '',
+    absText: item.resetAt ? formatResetShort(item.resetAt) : '',
+  }));
+  const layout = computeLayout(rows);
+
+  if (layout.compact) {
+    console.log(header);
+  } else {
+    console.log(`${header}  ${formatUpdatedAt()}`);
+  }
+
+  const timeFor = (row) => {
+    if (layout.timeMode === 'none') return '';
+    if (layout.timeMode === 'rel') return row.relText || row.absText || '';
+    if (row.relText && row.absText) return `${row.relText} · ${row.absText}`;
+    return row.relText || row.absText || '';
+  };
+
+  for (const row of rows) {
+    const label = truncate(row.label, layout.labelWidth).padEnd(layout.labelWidth);
+    const pct = colorize(row.percent, `${String(row.percent).padStart(3, ' ')}%`);
+
+    if (layout.barWidth === 0) {
+      console.log(`${label} ${pct}`);
+      continue;
+    }
+
+    const bar = renderBar(row.percent, layout.barWidth);
+    const timePart = layout.timeWidth > 0
+      ? ' ' + truncate(timeFor(row), layout.timeWidth).padEnd(layout.timeWidth)
+      : '';
+    console.log(`${label} ${pct} ${bar}${timePart}`.trimEnd());
   }
 }
 

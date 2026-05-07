@@ -171,6 +171,66 @@ async function promptSecret(question) {
   });
 }
 
+const SIDE_BY_SIDE_MIN_COLS = 90;
+const SIDE_BY_SIDE_GAP = 3;
+
+function visibleLength(str) {
+  return str.replace(/\x1b\[[0-9;]*m/g, '').length;
+}
+
+function padVisible(str, width) {
+  const v = visibleLength(str);
+  return v >= width ? str : str + ' '.repeat(width - v);
+}
+
+function maxLineWidth(frame) {
+  return frame.replace(/\n+$/, '').split('\n')
+    .reduce((m, l) => Math.max(m, visibleLength(l)), 0);
+}
+
+function combineFramesSideBySide(leftFrame, rightFrame, gap = SIDE_BY_SIDE_GAP) {
+  const left = leftFrame.replace(/\n+$/, '').split('\n');
+  const right = rightFrame.replace(/\n+$/, '').split('\n');
+  const lines = Math.max(left.length, right.length);
+  const leftWidth = left.reduce((m, l) => Math.max(m, visibleLength(l)), 0);
+  const padder = ' '.repeat(gap);
+  const out = [];
+  for (let i = 0; i < lines; i += 1) {
+    out.push(padVisible(left[i] || '', leftWidth) + padder + (right[i] || ''));
+  }
+  return out.join('\n') + '\n';
+}
+
+function shouldGoSideBySide() {
+  const cols = process.stdout.isTTY && process.stdout.columns
+    ? process.stdout.columns
+    : Number(process.env.VRL_TERM_COLS) || 0;
+  return cols >= SIDE_BY_SIDE_MIN_COLS;
+}
+
+function sideBySideHalfWidth() {
+  const cols = process.stdout.columns || Number(process.env.VRL_TERM_COLS) || 0;
+  return Math.max(40, Math.floor((cols - SIDE_BY_SIDE_GAP) / 2));
+}
+
+function sleepOrResize(ms) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (process.stdout.off) process.stdout.off('resize', finish);
+      else process.stdout.removeListener?.('resize', finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, ms);
+    if (process.stdout.isTTY && process.stdout.on) {
+      process.stdout.on('resize', finish);
+    }
+  });
+}
+
 function readDebugPort() {
   if (process.env.VRL_DEBUG_PORT) return process.env.VRL_DEBUG_PORT;
 
@@ -726,9 +786,12 @@ function isLoginRunning() {
   }
 }
 
-function runHelper(mode, extraArgs = []) {
+function runHelper(mode, extraArgs = [], options = {}) {
+  const { silent = false, termColsOverride } = options;
   const browser = findBrowser();
   const debugPort = readDebugPort();
+
+  const cols = termColsOverride ?? (process.stdout.columns || 0);
 
   const env = {
     ...process.env,
@@ -739,6 +802,7 @@ function runHelper(mode, extraArgs = []) {
     VRL_DEBUG_HOST: DEBUG_HOST,
     VRL_CHROME_LOG_FILE: LOG_FILE,
     VRL_STATE_ROOT: stateRoot,
+    ...(cols ? { VRL_TERM_COLS: String(cols) } : {}),
     ...(process.stdout.isTTY ? { VRL_FORCE_COLOR: '1' } : {}),
   };
 
@@ -748,9 +812,11 @@ function runHelper(mode, extraArgs = []) {
     encoding: 'utf8',
   });
 
-  if (result.stdout) process.stdout.write(result.stdout);
-  if (result.stderr) process.stderr.write(result.stderr);
-  if (typeof result.status === 'number') process.exitCode = result.status;
+  if (!silent) {
+    if (result.stdout) process.stdout.write(result.stdout);
+    if (result.stderr) process.stderr.write(result.stderr);
+    if (typeof result.status === 'number') process.exitCode = result.status;
+  }
 
   return {
     ok: result.status === 0,
@@ -760,9 +826,12 @@ function runHelper(mode, extraArgs = []) {
   };
 }
 
-function runClaudeHelper(mode, extraArgs = []) {
+function runClaudeHelper(mode, extraArgs = [], options = {}) {
+  const { silent = false, termColsOverride } = options;
   const browser = findBrowser();
   const debugPort = readDebugPort();
+
+  const cols = termColsOverride ?? (process.stdout.columns || 0);
 
   const env = {
     ...process.env,
@@ -771,6 +840,7 @@ function runClaudeHelper(mode, extraArgs = []) {
     VRL_DEBUG_PORT: debugPort,
     VRL_DEBUG_HOST: DEBUG_HOST,
     VRL_CHROME_LOG_FILE: LOG_FILE,
+    ...(cols ? { VRL_TERM_COLS: String(cols) } : {}),
     ...(process.stdout.isTTY ? { VRL_FORCE_COLOR: '1' } : {}),
   };
 
@@ -780,8 +850,10 @@ function runClaudeHelper(mode, extraArgs = []) {
     encoding: 'utf8',
   });
 
-  if (result.stdout) process.stdout.write(result.stdout);
-  if (result.stderr) process.stderr.write(result.stderr);
+  if (!silent) {
+    if (result.stdout) process.stdout.write(result.stdout);
+    if (result.stderr) process.stderr.write(result.stderr);
+  }
 
   return {
     ok: result.status === 0,
@@ -926,13 +998,33 @@ function doctor() {
 
 async function runOnce() {
   ensureAvailableAccess('render');
-  const result = runHelper('render');
-  if (!result.ok) process.exit(result.status);
 
-  if (hasClaudeAuth()) {
-    console.log('');
-    runClaudeHelper('render');
+  const claudeAvailable = hasClaudeAuth();
+  const sideBySide = claudeAvailable && shouldGoSideBySide();
+
+  if (!sideBySide) {
+    const result = runHelper('render');
+    if (!result.ok) process.exit(result.status);
+
+    if (claudeAvailable) {
+      console.log('');
+      runClaudeHelper('render');
+    }
+    return;
   }
+
+  const half = sideBySideHalfWidth();
+  const codex = runHelper('render', [], { silent: true, termColsOverride: half });
+  const claude = runClaudeHelper('render', [], { silent: true, termColsOverride: half });
+
+  if (!codex.ok) {
+    if (codex.stdout) process.stdout.write(codex.stdout);
+    if (codex.stderr) process.stderr.write(codex.stderr);
+    process.exit(codex.status);
+  }
+
+  const claudeFrame = claude.ok ? claude.stdout : claude.stdout + claude.stderr;
+  process.stdout.write(combineFramesSideBySide(codex.stdout, claudeFrame));
 }
 
 async function claudeWatchMode() {
@@ -961,6 +1053,7 @@ async function claudeWatchMode() {
       VRL_DEBUG_PORT: readDebugPort(),
       VRL_DEBUG_HOST: DEBUG_HOST,
       VRL_CHROME_LOG_FILE: LOG_FILE,
+      ...(process.stdout.columns ? { VRL_TERM_COLS: String(process.stdout.columns) } : {}),
     };
 
     const result = spawnSync(process.execPath, [path.join(PROJECT_ROOT, 'src', 'fetch-claude-usage.mjs'), 'render'], {
@@ -982,7 +1075,7 @@ async function claudeWatchMode() {
       process.stderr.write(`\x1b[H\x1b[J${frame}\n\nReintentando en ${REFRESH_SECONDS}s...\n`);
     }
 
-    await new Promise((resolve) => setTimeout(resolve, REFRESH_SECONDS * 1000));
+    await sleepOrResize(REFRESH_SECONDS * 1000);
   }
 }
 
@@ -1008,45 +1101,22 @@ async function watchMode() {
   const showClaude = hasClaudeAuth();
 
   while (true) {
-    const browser = findBrowser();
+    const sideBySide = showClaude && shouldGoSideBySide();
+    const half = sideBySide ? sideBySideHalfWidth() : undefined;
 
-    const codexEnv = {
-      ...process.env,
-      ...(browser ? { CHROME_BIN: browser } : {}),
-      VRL_PROFILE_DIR: PROFILE_DIR,
-      VRL_URL: URL,
-      VRL_DEBUG_PORT: readDebugPort(),
-      VRL_DEBUG_HOST: DEBUG_HOST,
-      VRL_CHROME_LOG_FILE: LOG_FILE,
-      VRL_FORCE_COLOR: '1',
-      VRL_STATE_ROOT: stateRoot,
-    };
-
-    const codexResult = spawnSync(process.execPath, [path.join(PROJECT_ROOT, 'src', 'fetch-usage.mjs'), 'render'], {
-      stdio: ['inherit', 'pipe', 'pipe'],
-      env: codexEnv,
-      encoding: 'utf8',
-    });
-
+    const codexResult = runHelper('render', [], { silent: true, termColsOverride: half });
     let frame = `${codexResult.stdout || ''}${codexResult.stderr || ''}`;
 
     if (showClaude) {
-      const claudeEnv = {
-        ...process.env,
-        VRL_FORCE_COLOR: '1',
-        VRL_STATE_ROOT: stateRoot,
-      };
+      const claudeResult = runClaudeHelper('render', [], { silent: true, termColsOverride: half });
+      const claudeFrame = claudeResult.status === 0
+        ? (claudeResult.stdout || '')
+        : `${claudeResult.stdout || ''}${claudeResult.stderr || ''}`;
 
-      const claudeResult = spawnSync(process.execPath, [path.join(PROJECT_ROOT, 'src', 'fetch-claude-usage.mjs'), 'render'], {
-        stdio: ['inherit', 'pipe', 'pipe'],
-        env: claudeEnv,
-        encoding: 'utf8',
-      });
-
-      if (claudeResult.status === 0) {
-        frame += `\n${claudeResult.stdout || ''}`;
+      if (sideBySide && codexResult.status === 0) {
+        frame = combineFramesSideBySide(codexResult.stdout || '', claudeFrame);
       } else {
-        frame += `\n${claudeResult.stdout || ''}${claudeResult.stderr || ''}`;
+        frame += `\n${claudeFrame}`;
       }
     }
 
@@ -1061,7 +1131,7 @@ async function watchMode() {
       process.stderr.write(`\x1b[H\x1b[J${frame}\n\nReintentando en ${REFRESH_SECONDS}s...\n`);
     }
 
-    await new Promise((resolve) => setTimeout(resolve, REFRESH_SECONDS * 1000));
+    await sleepOrResize(REFRESH_SECONDS * 1000);
   }
 }
 
